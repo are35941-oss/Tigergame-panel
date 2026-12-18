@@ -1,0 +1,311 @@
+import { Router } from "express";
+import { requireAuth } from "../middleware/auth.js";
+import { readJSON } from "../services/db.js";
+import {
+  addNodeAllocations,
+  createRemoteNode,
+  deleteNodeAllocation,
+  deleteRemoteNode,
+  getNodeById,
+  listAllNodes,
+  listPublicNodes,
+  readAllAllocations,
+  recordNodeHeartbeat,
+  regenerateRemoteNodeToken,
+  updateRemoteNode,
+  verifyNodeBearerToken,
+} from "../services/nodeStore.js";
+import { nodeDaemonClient, NodeOfflineError } from "../services/nodeClient.js";
+import { selectBestNodeAndAllocation } from "../../utils/nodeScheduler.js";
+
+const router = Router();
+
+function buildSetupSnippet(node: any, setupToken: string) {
+  return [
+    `DAEMON_PORT=${node.daemon_port}`,
+    `DAEMON_TOKEN=${setupToken}`,
+    `PANEL_WS_JWT_SECRET="<match your Panel DAEMON_WS_SECRET / JWT_SECRET>"`,
+    `USE_DOCKER=true`,
+  ].join("\n");
+}
+
+// Push-heartbeat endpoint authenticated directly by per-node Daemon Bearer token
+router.post("/heartbeat", async (req, res) => {
+  try {
+    const auth = req.headers.authorization || "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const node = await verifyNodeBearerToken(token);
+    if (!node) {
+      return res.status(401).json({ error: "Invalid daemon token" });
+    }
+    const updated = await recordNodeHeartbeat(node.id, req.body || {});
+    res.json({ success: true, status: updated?.status, last_heartbeat_at: updated?.last_heartbeat_at });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.use(requireAuth);
+
+router.get("/", async (_req, res) => {
+  try {
+    const nodes = await listPublicNodes();
+    res.json(nodes);
+  } catch (err) {
+    console.error("Error loading nodes:", err);
+    res.status(500).json({ error: "Failed to load nodes" });
+  }
+});
+
+router.get("/allocations", async (_req, res) => {
+  try {
+    const allocations = await readAllAllocations();
+    res.json(allocations);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/:id/allocations", async (req, res) => {
+  try {
+    const all = await readAllAllocations();
+    res.json(all.filter((a) => a.node_id === req.params.id));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/schedule-preview", async (req, res) => {
+  try {
+    const { ramGb = 4, diskGb = 10, location = "any", nodeId, port } = req.body || {};
+    const [nodes, allocations, servers] = await Promise.all([
+      listAllNodes(true),
+      readAllAllocations(),
+      readJSON("servers.json").then((s) => (Array.isArray(s) ? s : [])),
+    ]);
+
+    const result = selectBestNodeAndAllocation(nodes, allocations, servers, {
+      requiredMemoryMb: Number(ramGb) * 1024,
+      requiredDiskMb: Number(diskGb) * 1024,
+      preferredNodeId: nodeId || undefined,
+      preferredLocation: location || "any",
+      preferredPort: port ? Number(port) : undefined,
+      allowLocalFallback: true,
+    });
+
+    if (!result) {
+      return res.json({ scheduled: false, reason: "No online node with sufficient capacity and unassigned port allocation." });
+    }
+
+    res.json({
+      scheduled: true,
+      node: {
+        id: result.node.id,
+        name: result.node.name,
+        location: result.node.location,
+        fqdn_or_ip: result.node.fqdn_or_ip,
+      },
+      allocation: result.allocation,
+      availableMemoryMb: result.availableMemoryMb,
+      availableDiskMb: result.availableDiskMb,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const {
+      name,
+      fqdn_or_ip,
+      hostname,
+      ip,
+      daemon_port,
+      apiPort,
+      use_ssl,
+      ssl,
+      total_memory_mb,
+      memory,
+      total_disk_mb,
+      disk,
+      total_cpu_cores,
+      location,
+      token,
+      defaultPortRangeStart,
+      defaultPortRangeEnd,
+    } = req.body;
+
+    const targetHost = fqdn_or_ip || hostname || ip;
+    if (!name || !targetHost) {
+      return res.status(400).json({ error: "Node name and FQDN/IP are required" });
+    }
+
+    const created = await createRemoteNode({
+      name,
+      fqdn_or_ip: targetHost,
+      daemon_port: Number(daemon_port || apiPort || 8080),
+      use_ssl: Boolean(use_ssl ?? ssl),
+      total_memory_mb: Number(total_memory_mb || memory || 8192),
+      total_disk_mb: Number(total_disk_mb || disk || 51200),
+      total_cpu_cores: Number(total_cpu_cores || 4),
+      location: location || "Default",
+      customToken: token,
+      defaultPortRangeStart: defaultPortRangeStart ? Number(defaultPortRangeStart) : undefined,
+      defaultPortRangeEnd: defaultPortRangeEnd ? Number(defaultPortRangeEnd) : undefined,
+    });
+
+    res.status(201).json({
+      success: true,
+      node: created.node,
+      setupToken: created.setupToken,
+      createdAllocations: created.createdAllocations,
+      daemonEnvSnippet: buildSetupSnippet(created.node, created.setupToken),
+    });
+  } catch (err: any) {
+    console.error("Error creating node:", err);
+    res.status(400).json({ error: err.message || "Failed to save node" });
+  }
+});
+
+router.put("/:id", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const updated = await updateRemoteNode(req.params.id, req.body || {});
+    if (!updated) {
+      return res.status(404).json({ error: "Remote node not found" });
+    }
+    res.json({ success: true, node: updated });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete("/:id", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const result = await deleteRemoteNode(req.params.id);
+    if (!result.deleted) {
+      return res.status(400).json({ error: result.reason || "Unable to delete node" });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/:id/token", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const rotated = await regenerateRemoteNodeToken(req.params.id);
+    if (!rotated) {
+      return res.status(404).json({ error: "Remote node not found" });
+    }
+    res.json({
+      success: true,
+      node: rotated.node,
+      setupToken: rotated.setupToken,
+      daemonEnvSnippet: buildSetupSnippet(rotated.node, rotated.setupToken),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/:id/allocations", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const node = await getNodeById(req.params.id);
+    if (!node) return res.status(404).json({ error: "Node not found" });
+
+    const ip = String(req.body?.ip || node.fqdn_or_ip || "0.0.0.0");
+    const startPort = Number(req.body?.startPort || req.body?.port);
+    const endPort = Number(req.body?.endPort || startPort);
+    const result = await addNodeAllocations(node.id, ip, startPort, endPort);
+
+    res.status(201).json({
+      success: true,
+      created: result.created,
+      skipped: result.skipped,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete("/:id/allocations/:allocId", async (req, res) => {
+  const user = (req as any).user;
+  if (!user || (user.role !== "admin" && user.role !== "owner")) {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+
+  try {
+    const result = await deleteNodeAllocation(req.params.id, req.params.allocId);
+    if (!result.deleted) {
+      return res.status(400).json({ error: result.reason });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/:id/health", async (req, res) => {
+  try {
+    const node = await getNodeById(req.params.id);
+    if (!node) {
+      return res.status(404).json({ error: "Node not found" });
+    }
+    if (node.isLocal) {
+      return res.json({ status: "healthy", nodeStatus: "online", message: "Controller local node online" });
+    }
+    try {
+      const health = await nodeDaemonClient.getHealth(node);
+      await recordNodeHeartbeat(node.id, {
+        total_memory_mb: health.totalMemoryMb,
+        free_memory_mb: health.freeMemoryMb,
+        total_disk_mb: health.totalDiskMb,
+        free_disk_mb: health.freeDiskMb,
+        total_cpu_cores: health.cpuCores,
+        cpu_usage_pct: health.cpuUsagePct,
+        os_info: health.os,
+      });
+      res.json({ status: "healthy", nodeStatus: node.status === "maintenance" ? "maintenance" : "online", health });
+    } catch (err: any) {
+      if (err instanceof NodeOfflineError && node.status !== "maintenance") {
+        await updateRemoteNode(node.id, { status: "offline" }).catch(() => {});
+      }
+      const statusCode = err instanceof NodeOfflineError ? 503 : 502;
+      res.status(statusCode).json({
+        status: "unreachable",
+        nodeStatus: node.status === "maintenance" ? "maintenance" : "offline",
+        error: err.message,
+      });
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+export default router;

@@ -1,0 +1,49 @@
+import { listAllNodes, markStaleNodesOffline, recordNodeHeartbeat } from "./nodeStore.js";
+import { nodeDaemonClient } from "./nodeClient.js";
+
+const POLL_INTERVAL_MS = 15_000;
+let timer: NodeJS.Timeout | null = null;
+let isPolling = false;
+
+export async function pollRemoteNodesOnce(): Promise<void> {
+  if (isPolling) return;
+  isPolling = true;
+  try {
+    const nodes = await listAllNodes(false);
+    await Promise.allSettled(
+      nodes.map(async (node) => {
+        if (node.status === "maintenance") return;
+        try {
+          const health = await nodeDaemonClient.getHealth(node);
+          await recordNodeHeartbeat(node.id, {
+            total_memory_mb: health.totalMemoryMb,
+            free_memory_mb: health.freeMemoryMb,
+            total_disk_mb: health.totalDiskMb,
+            free_disk_mb: health.freeDiskMb,
+            total_cpu_cores: health.cpuCores,
+            cpu_usage_pct: health.cpuUsagePct,
+            os_info: health.os,
+          });
+        } catch {
+          // Missed ping handled cleanly by markStaleNodesOffline after threshold
+        }
+      })
+    );
+    await markStaleNodesOffline();
+  } catch (err) {
+    console.error("[nodeMonitor] Heartbeat sweep error:", err);
+  } finally {
+    isPolling = false;
+  }
+}
+
+export function startNodeHeartbeatMonitor(): void {
+  if (timer) return;
+  timer = setInterval(() => {
+    pollRemoteNodesOnce().catch(() => {});
+  }, POLL_INTERVAL_MS);
+  // Perform non-blocking initial sweep shortly after boot
+  setTimeout(() => {
+    pollRemoteNodesOnce().catch(() => {});
+  }, 3000);
+}
