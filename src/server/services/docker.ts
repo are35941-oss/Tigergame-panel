@@ -3,7 +3,7 @@ import axios from "axios";
 import fs from "fs-extra";
 import path from "path";
 import os from "os";
-import { exec } from "child_process";
+import { exec, execFileSync } from "child_process";
 import { promisify } from "util";
 const execAsync = promisify(exec);
 
@@ -11,61 +11,35 @@ import { panelEvents } from "../events.js"; // Import socket for logs
 import { readJSON } from "./db.js";
 import { downloadJar } from "./jarDownloader.js";
 import { getJavaVersionForMinecraft } from "../../utils/minecraftJava.js";
+import {
+  hasDockerEndpoint,
+  resolveDockerSocketPath,
+  shouldAttemptDockerPing,
+} from "../../utils/dockerHealth.js";
 
 export const getSocketPath = (): string => {
-  if (process.platform === 'win32') return '//./pipe/docker_engine';
-
-  const clean = (p: string) => p.replace(/^unix:\/\//, '').trim();
-
-  // 1. Explicit environment variables
-  if (process.env.DOCKER_SOCKET_PATH) {
-    const cleaned = clean(process.env.DOCKER_SOCKET_PATH);
-    if (fs.existsSync(cleaned)) return cleaned;
-  }
-  if (process.env.DOCKER_HOST && process.env.DOCKER_HOST.startsWith('unix://')) {
-    const cleaned = clean(process.env.DOCKER_HOST);
-    if (fs.existsSync(cleaned)) return cleaned;
-  }
-
-  // 2. Candidate unix socket paths
-  const candidates = [
-    '/var/run/docker.sock',
-    '/run/docker.sock',
-    '/run/user/1000/docker.sock',
-    '/root/.docker/run/docker.sock',
-    process.env.XDG_RUNTIME_DIR ? path.join(process.env.XDG_RUNTIME_DIR, 'docker.sock') : null
-  ].filter(Boolean) as string[];
-
-  for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return p;
-    }
-  }
-
-  return process.env.DOCKER_SOCKET_PATH ? clean(process.env.DOCKER_SOCKET_PATH) : '/var/run/docker.sock';
+  return resolveDockerSocketPath(process.env, process.platform, (p) => fs.existsSync(p));
 };
 
 export const hasDockerSocket = (): boolean => {
-  if (process.platform === 'win32') return true;
-  if (process.env.DOCKER_HOST && !process.env.DOCKER_HOST.startsWith('unix://')) return true;
-
-  const clean = (p: string) => p.replace(/^unix:\/\//, '').trim();
-  if (process.env.DOCKER_SOCKET_PATH && fs.existsSync(clean(process.env.DOCKER_SOCKET_PATH))) return true;
-  if (process.env.DOCKER_HOST && fs.existsSync(clean(process.env.DOCKER_HOST))) return true;
-
-  const candidates = [
-    '/var/run/docker.sock',
-    '/run/docker.sock',
-    '/run/user/1000/docker.sock',
-    '/root/.docker/run/docker.sock',
-    process.env.XDG_RUNTIME_DIR ? path.join(process.env.XDG_RUNTIME_DIR, 'docker.sock') : null
-  ].filter(Boolean) as string[];
-
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return true;
-  }
-  return false;
+  return hasDockerEndpoint(process.env, process.platform, (p) => fs.existsSync(p));
 };
+
+let cachedDockerCliExists: boolean | null = null;
+function hasDockerCli(): boolean {
+  if (cachedDockerCliExists !== null) return cachedDockerCliExists;
+  try {
+    execFileSync("which", ["docker"], { stdio: "ignore" });
+    cachedDockerCliExists = true;
+  } catch {
+    cachedDockerCliExists = false;
+  }
+  return cachedDockerCliExists;
+}
+
+function hasSystemdRuntime(): boolean {
+  return process.platform === "linux" && fs.existsSync("/run/systemd/system");
+}
 
 export const defaultDocker = new Docker({ socketPath: getSocketPath() });
 
@@ -73,16 +47,23 @@ export const defaultDocker = new Docker({ socketPath: getSocketPath() });
 let dockerReachable = false;
 let lastCheckTime = 0;
 let isCheckingDocker = false;
+let loggedFallbackNotice = false;
 
 export const isDockerAlive = () => dockerReachable;
 
 export const autoHealDocker = async (): Promise<boolean> => {
   if (process.platform !== "linux") return false;
+  if (!hasDockerSocket() && (!hasDockerCli() || !hasSystemdRuntime())) {
+    return false;
+  }
   try {
     const sock = getSocketPath();
     await execAsync("sudo systemctl start docker 2>/dev/null || systemctl start docker 2>/dev/null || sudo service docker start 2>/dev/null || service docker start 2>/dev/null || true").catch(() => {});
     if (fs.existsSync(sock)) {
       await execAsync(`chmod 666 ${sock} 2>/dev/null || sudo chmod 666 ${sock} 2>/dev/null || true`).catch(() => {});
+    }
+    if (!hasDockerSocket()) {
+      return false;
     }
     await new Promise(r => setTimeout(r, 600));
     const d = await getDocker("local");
@@ -96,13 +77,26 @@ export const autoHealDocker = async (): Promise<boolean> => {
 };
 
 export const checkDockerAlive = async (force = false): Promise<boolean> => {
-  if (process.env.ENABLE_DOCKER === "false") {
+  const decision = shouldAttemptDockerPing({
+    enableDockerEnv: process.env.ENABLE_DOCKER,
+    hasEndpoint: hasDockerSocket(),
+    hasDockerCli: hasDockerCli(),
+    hasSystemd: hasSystemdRuntime(),
+  });
+
+  if (!decision.ping) {
     dockerReachable = false;
+    lastCheckTime = Date.now();
+    if (decision.reason === "no_socket_in_sandbox" && !loggedFallbackNotice) {
+      loggedFallbackNotice = true;
+      console.log("[Docker] No Docker daemon socket detected; using local/sandbox runtime fallback.");
+    }
     return false;
   }
 
   const now = Date.now();
-  if (!force && (now - lastCheckTime) < 5000) {
+  const cacheWindowMs = dockerReachable ? 5000 : 30000;
+  if (!force && (now - lastCheckTime) < cacheWindowMs) {
     return dockerReachable;
   }
   if (isCheckingDocker) return dockerReachable;
@@ -120,22 +114,28 @@ export const checkDockerAlive = async (force = false): Promise<boolean> => {
     return true;
   } catch (err: any) {
     const msg = String(err?.message || err);
-    console.warn(`[Docker] Direct ping failed: ${msg}. Attempting self-healing...`);
+    if (!loggedFallbackNotice) {
+      console.log(`[Docker] Daemon ping unavailable (${msg}); attempting recovery.`);
+    }
 
     const healed = await autoHealDocker();
     if (healed) {
-      console.log("[Docker] Auto-heal succeeded. Docker daemon is now responding.");
+      console.log("[Docker] Recovery succeeded. Docker daemon is now responding.");
+      loggedFallbackNotice = false;
       return true;
     }
 
-    // CLI fallback check
-    try {
-      await execAsync("docker info > /dev/null 2>&1 || sudo docker info > /dev/null 2>&1");
-      dockerReachable = true;
-      lastCheckTime = Date.now();
-      return true;
-    } catch (_) {}
+    // CLI fallback check only if CLI exists
+    if (hasDockerCli()) {
+      try {
+        await execAsync("docker info > /dev/null 2>&1 || sudo docker info > /dev/null 2>&1");
+        dockerReachable = true;
+        lastCheckTime = Date.now();
+        return true;
+      } catch (_) {}
+    }
 
+    loggedFallbackNotice = true;
     dockerReachable = false;
     lastCheckTime = Date.now();
     return false;

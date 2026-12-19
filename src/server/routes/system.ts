@@ -247,7 +247,7 @@ router.put("/settings", async (req, res) => {
   if(user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden"});
   const { 
     panelName, panelLogo, panelBackgroundImage, panelBackgroundBlur, 
-    enablePlayit, enableTutorial, enableLoginAnimation, enableRegistration, theme,
+    enablePlayit, enablePinggy, enableTutorial, enableLoginAnimation, enableRegistration, theme,
     enableGoogleLogin, firebaseApiKey, firebaseAuthDomain, firebaseProjectId,
     firebaseStorageBucket, firebaseMessagingSenderId, firebaseAppId, defaultRuntime 
   } = req.body;
@@ -278,6 +278,7 @@ router.put("/settings", async (req, res) => {
   if (panelBackgroundImage !== undefined) settings.panelBackgroundImage = panelBackgroundImage;
   if (panelBackgroundBlur !== undefined) settings.panelBackgroundBlur = panelBackgroundBlur;
   if (enablePlayit !== undefined) settings.enablePlayit = enablePlayit;
+  if (enablePinggy !== undefined) settings.enablePinggy = enablePinggy;
   if (enableTutorial !== undefined) settings.enableTutorial = enableTutorial;
   if (enableLoginAnimation !== undefined) settings.enableLoginAnimation = enableLoginAnimation;
   if (enableRegistration !== undefined) settings.enableRegistration = enableRegistration;
@@ -303,49 +304,80 @@ router.put("/settings", async (req, res) => {
   res.json({ success: true, defaultRuntime: settings.defaultRuntime });
 });
 
+router.get("/update-info", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
+
+  let commit = "unknown";
+  let branch = "main";
+  try {
+    const { stdout: rev } = await execPromise("git rev-parse --short HEAD");
+    if (rev.trim()) commit = rev.trim();
+  } catch {}
+  try {
+    const { stdout: br } = await execPromise("git rev-parse --abbrev-ref HEAD");
+    if (br.trim() && br.trim() !== "HEAD") branch = br.trim();
+  } catch {}
+
+  res.json({
+    version: "3.0.0",
+    commit,
+    branch,
+    repoUrl: "https://github.com/are35941-oss/Tigergame-panel",
+    oneClickCommand:
+      "curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigergame-panel/main/install.sh | sudo bash -s -- --one-click-update",
+    localCommand: "sudo bash install.sh --one-click-update --in-place",
+  });
+});
+
 router.post("/update", async (req, res) => {
   const user = (req as any).user;
-  if(user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden"});
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
 
-  // Broadcast to all clients to refresh in a few seconds
   const io = req.app.get("io");
   if (io) {
     io.emit("system_update_started");
   }
 
-  res.json({ success: true, message: "Update process started" });
+  res.json({ success: true, message: "One-click update started via install.sh" });
 
   const { spawn } = await import("child_process");
   const fs = await import("fs");
   setTimeout(() => {
     try {
-      const outLog = fs.openSync("/tmp/jtg_update.log", "a");
-      const errLog = fs.openSync("/tmp/jtg_update.log", "a");
-      const child = spawn("bash", ["update.sh"], {
-        detached: true,
-        stdio: ["ignore", outLog, errLog],
-        env: { ...process.env, NON_INTERACTIVE: "true" },
-        cwd: process.cwd()
-      });
+      const logPath = "/tmp/tigergp_update.log";
+      fs.writeFileSync(logPath, `[tigergp] One-click update triggered at ${new Date().toISOString()}\n`);
+      const outLog = fs.openSync(logPath, "a");
+      const errLog = fs.openSync(logPath, "a");
+      const child = spawn(
+        "bash",
+        ["install.sh", "--one-click-update", "--in-place", "--non-interactive"],
+        {
+          detached: true,
+          stdio: ["ignore", outLog, errLog],
+          env: { ...process.env, NON_INTERACTIVE: "true" },
+          cwd: process.cwd(),
+        }
+      );
       child.unref();
     } catch (e) {
       console.error("Failed to spawn update process:", e);
     }
-  }, 1000);
+  }, 800);
 });
 
 router.get("/update-status", async (req, res) => {
   const user = (req as any).user;
-  if(user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden"});
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
 
   try {
     const fs = await import("fs/promises");
-    const logContent = await fs.readFile("/tmp/jtg_update.log", "utf-8");
+    const logContent = await fs.readFile("/tmp/tigergp_update.log", "utf-8");
     const lines = logContent.split("\n");
-    const recentLines = lines.slice(-40).join("\n");
+    const recentLines = lines.slice(-60).join("\n");
     res.json({ success: true, logs: recentLines });
   } catch (e) {
-    res.json({ success: true, logs: "No active update log found." });
+    res.json({ success: true, logs: "No update log yet. Click 'One-Click Update Panel' or run install.sh --one-click-update." });
   }
 });
 

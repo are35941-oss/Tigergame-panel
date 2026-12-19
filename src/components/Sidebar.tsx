@@ -96,6 +96,19 @@ export function Sidebar({ onClose, isCollapsed, toggleCollapse }: SidebarProps) 
             glow: "shadow-[0_0_14px_rgba(59,130,246,0.28)]",
           },
         },
+        {
+          name: "AI Builder",
+          path: "/ai-builder",
+          icon: <Sparkles size={18} />,
+          badge: "AI",
+          badgeColor: "bg-cyan-400/20 text-cyan-200 border-cyan-400/40",
+          color: {
+            text: "text-amber-300",
+            bg: "bg-amber-500/12",
+            border: "border-amber-400",
+            glow: "shadow-[0_0_14px_rgba(251,191,36,0.28)]",
+          },
+        },
       ],
     },
     ...(isOwnerOrAdmin

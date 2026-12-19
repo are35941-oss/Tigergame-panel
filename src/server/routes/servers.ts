@@ -259,6 +259,99 @@ router.post("/:id/playit/reset", async (req, res) => {
   });
 });
 
+import { getPinggyStatus, startPinggyTunnel, stopPinggyTunnel } from "../services/pinggy.js";
+
+async function loadAuthorizedServerForTunnel(req: express.Request, res: express.Response) {
+  const user = (req as any).user;
+  const { id } = req.params;
+  const { readJSON } = await import("../services/db.js");
+  const servers = (await readJSON("servers.json")) || [];
+  const server = servers.find((s: any) => s.id === id);
+  if (!server) {
+    res.status(404).json({ error: "Server not found" });
+    return null;
+  }
+  const hasAccess =
+    user.role === "admin" ||
+    user.role === "owner" ||
+    server.owner === user.id ||
+    (Array.isArray(server.subUsers) && server.subUsers.some((su: any) => su.userId === user.id));
+  if (!hasAccess) {
+    res.status(403).json({ error: "Forbidden" });
+    return null;
+  }
+  return server;
+}
+
+router.get("/:id/pinggy", async (req, res) => {
+  try {
+    const server = await loadAuthorizedServerForTunnel(req, res);
+    if (!server) return;
+    const status = await getPinggyStatus(server.id, Number(server.port) || 25565);
+    res.json(status);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to read Pinggy status" });
+  }
+});
+
+router.post("/:id/pinggy/start", async (req, res) => {
+  try {
+    const server = await loadAuthorizedServerForTunnel(req, res);
+    if (!server) return;
+    const localPort = Number(req.body?.localPort ?? server.port ?? 25565);
+    const protocol = req.body?.protocol ? String(req.body.protocol) : "tcp";
+    const region = req.body?.region ? String(req.body.region) : "a";
+    const tier = typeof req.body?.tier === "string" ? req.body.tier : undefined;
+    const token = typeof req.body?.token === "string" ? req.body.token : undefined;
+
+    const status = await startPinggyTunnel(server.id, {
+      localPort,
+      protocol,
+      region,
+      tier,
+      token,
+    });
+    res.json(status);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Failed to start Pinggy tunnel" });
+  }
+});
+
+router.post("/:id/pinggy/stop", async (req, res) => {
+  try {
+    const server = await loadAuthorizedServerForTunnel(req, res);
+    if (!server) return;
+    await stopPinggyTunnel(server.id);
+    const status = await getPinggyStatus(server.id, Number(server.port) || 25565);
+    res.json(status);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to stop Pinggy tunnel" });
+  }
+});
+
+router.post("/:id/pinggy/restart", async (req, res) => {
+  try {
+    const server = await loadAuthorizedServerForTunnel(req, res);
+    if (!server) return;
+    const localPort = Number(req.body?.localPort ?? server.port ?? 25565);
+    const protocol = req.body?.protocol ? String(req.body.protocol) : "tcp";
+    const region = req.body?.region ? String(req.body.region) : "a";
+    const tier = typeof req.body?.tier === "string" ? req.body.tier : undefined;
+    const token = typeof req.body?.token === "string" ? req.body.token : undefined;
+
+    const status = await startPinggyTunnel(server.id, {
+      localPort,
+      protocol,
+      region,
+      tier,
+      token,
+    });
+    res.json(status);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Failed to restart Pinggy tunnel" });
+  }
+});
+
 // Sub-users endpoints
 router.get("/:id/subusers", async (req, res) => {
   try {

@@ -13,8 +13,10 @@ Repository: **https://github.com/are35941-oss/Tigergame-panel**
 - **Live Console & Telemetry Streaming**: Short-lived Panel-issued JWTs authenticate browser WebSocket connections for real-time console output, command dispatch, and CPU/RAM/player-count metrics.
 - **Docker & Local JVM Execution**: Run Minecraft servers (Vanilla, Paper, Purpur, Spigot, Fabric, Forge, Velocity, BungeeCord) inside isolated Docker containers or local JVM processes, with automatic Java version selection and EULA acceptance.
 - **Scoped File Manager & SFTP**: Browse, edit, upload, download, archive, and delete files strictly scoped to each server directory.
+- **Pinggy SSH Tunnel & Playit Integration**: Expose Minecraft Java (TCP), Bedrock/Voice (UDP), or web maps (HTTP) publicly on port 443 via Pinggy SSH tunnels with live address extraction and optional `PINGGY_TOKEN`.
+- **AI Builder & Server Assistant**: Generate ready-to-deploy Minecraft server blueprints (`PAPER`, `PURPUR`, `FABRIC`, `FORGE`, `VELOCITY`, etc.) and chat with diagnostics AI via Gemini (`GEMINI_API_KEY`) or any OpenAI-compatible provider (`AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`), plus Bearer `tigergp-...` API key automation on `/api/ai/*`.
 - **Fault Tolerance**: Background node health monitor automatically marks unreachable nodes `offline` and surfaces clear, graceful UI feedback when a server's host node is offline or under maintenance.
-- **Automated Linux Installer (`install.sh`)**: Single interactive/CLI script to deploy the Control Panel, Remote Node Daemon, or Both with `systemd`, firewall rules, and generated cryptographic secrets.
+- **Automated Linux Installer & One-Click Updater (`install.sh`)**: Single interactive/CLI script to deploy the Control Panel, Remote Node Daemon, or Both — plus one-click GitHub updates with config backups and automatic `dist/` rollback.
 
 ---
 
@@ -54,10 +56,16 @@ sudo bash install.sh
 1. **Install tigergp Control Panel** (`--panel`) — Installs Node.js 20+, Docker/OpenJDK 21, dependencies, builds the app, generates `JWT_SECRET` & `DAEMON_WS_SECRET`, and registers `tigergp-panel.service` on port `3000`.
 2. **Install tigergp Node Daemon** (`--daemon`) — Installs the worker agent (`tigergp-daemon.service`) on a remote machine on port `8080` and opens Minecraft ports (`25565:25600/tcp,udp`).
 3. **Install Both (All-in-One)** (`--both`) — Installs and links both the Control Panel and local Node Daemon on the same host.
-4. **Update Existing Installation** (`--update`) — Syncs updated code, rebuilds, and restarts active `tigergp` services.
-5. **Create Admin / Owner User** (`--create-admin`) — Creates an owner/admin account interactively.
-6. **Restart tigergp Services** (`--restart`)
-7. **Uninstall systemd Services** (`--uninstall`)
+4. **One-Click Panel Updater** (`--one-click-update`) — Backs up `.env` & `.data`, pulls the latest code from GitHub, rebuilds with automatic `dist/` rollback on error, restarts services, and runs a health check.
+5. **Update from Local Directory** (`--update`)
+6. **Create Admin / Owner User** (`--create-admin`) — Creates an owner/admin account interactively.
+7. **Restart tigergp Services** (`--restart`)
+8. **Uninstall systemd Services** (`--uninstall`)
+
+**One-Click Update from anywhere:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigergame-panel/main/install.sh | sudo bash -s -- --one-click-update
+```
 
 ### Non-Interactive Examples
 

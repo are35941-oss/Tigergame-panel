@@ -19,6 +19,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Defaults (overridable via CLI flags or interactive prompts) ---
 ACTION=""
+REPO_URL="https://github.com/are35941-oss/Tigergame-panel.git"
+REPO_BRANCH="main"
+FORCE_UPDATE="false"
 PANEL_DIR="/opt/tigergp-panel"
 DAEMON_DIR="/opt/tigergp-daemon"
 DAEMON_DATA_DIR="/var/lib/tigergp-daemon"
@@ -55,12 +58,16 @@ Modes (if omitted, launches interactive menu):
   --panel                 Install / configure tigergp Control Panel
   --daemon                Install / configure tigergp Node Daemon (worker host)
   --both                  Install both Control Panel and Node Daemon on this host
-  --update                Update existing Panel and/or Daemon installation
+  --one-click-update      Fetch latest from GitHub, backup config, rebuild & restart
+  --update                Update existing Panel and/or Daemon from local repo
   --create-admin          Create an admin/owner user in the Control Panel
   --restart               Restart installed tigergp systemd services
   --uninstall             Stop and remove tigergp systemd services
 
 Options:
+  --repo=URL              Git repository URL (default: Tigergame-panel on GitHub)
+  --branch=NAME           Git branch for one-click update (default: main)
+  --force-update          Reset tracked local changes during one-click update
   --panel-dir=PATH        Control Panel install directory (default: /opt/tigergp-panel)
   --daemon-dir=PATH       Node Daemon install directory (default: /opt/tigergp-daemon)
   --data-dir=PATH         Daemon server data directory (default: /var/lib/tigergp-daemon)
@@ -84,10 +91,14 @@ parse_args() {
       --panel) ACTION="panel" ;;
       --daemon) ACTION="daemon" ;;
       --both) ACTION="both" ;;
+      --one-click-update) ACTION="one-click-update" ;;
       --update) ACTION="update" ;;
       --create-admin) ACTION="create-admin" ;;
       --restart) ACTION="restart" ;;
       --uninstall) ACTION="uninstall" ;;
+      --repo=*) REPO_URL="${arg#*=}" ;;
+      --branch=*) REPO_BRANCH="${arg#*=}" ;;
+      --force-update) FORCE_UPDATE="true" ;;
       --panel-dir=*) PANEL_DIR="${arg#*=}" ;;
       --daemon-dir=*) DAEMON_DIR="${arg#*=}" ;;
       --data-dir=*) DAEMON_DATA_DIR="${arg#*=}" ;;
@@ -188,16 +199,16 @@ install_base_packages() {
     apt)
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
-      apt-get install -y -qq curl git ca-certificates openssl gnupg rsync tar unzip >/dev/null
+      apt-get install -y -qq curl git ca-certificates openssl gnupg rsync tar unzip openssh-client >/dev/null
       ;;
     dnf|yum)
-      "$pm" install -y -q curl git ca-certificates openssl rsync tar unzip >/dev/null
+      "$pm" install -y -q curl git ca-certificates openssl rsync tar unzip openssh-clients >/dev/null
       ;;
     pacman)
-      pacman -Sy --noconfirm --needed curl git ca-certificates openssl rsync tar unzip >/dev/null
+      pacman -Sy --noconfirm --needed curl git ca-certificates openssl rsync tar unzip openssh >/dev/null
       ;;
     *)
-      log_warn "Unsupported package manager. Ensure curl, git, openssl, Node.js 20+, and Docker/Java are installed."
+      log_warn "Unsupported package manager. Ensure curl, git, openssl, ssh, Node.js 20+, and Docker/Java are installed."
       ;;
   esac
 }
@@ -568,6 +579,147 @@ EOF
   log_info "Service status: systemctl status tigergp-daemon"
 }
 
+backup_panel_state() {
+  local dir="$1"
+  local ts
+  ts="$(date +%Y%m%d_%H%M%S)"
+  local backup_dir="${dir}/.update-backup-${ts}"
+  mkdir -p "$backup_dir"
+  [[ -f "${dir}/.env" ]] && cp -a "${dir}/.env" "${backup_dir}/.env"
+  if [[ -d "${dir}/.data" ]]; then
+    mkdir -p "${backup_dir}/.data"
+    find "${dir}/.data" -maxdepth 1 -type f -exec cp -a {} "${backup_dir}/.data/" \;
+  fi
+  if [[ -d "${dir}/dist" ]]; then
+    cp -a "${dir}/dist" "${backup_dir}/dist"
+  fi
+  echo "$backup_dir"
+}
+
+check_panel_health() {
+  local port="$1"
+  local attempts=10
+  for ((i=1; i<=attempts; i++)); do
+    if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+one_click_update() {
+  local target_panel="$PANEL_DIR"
+  if [[ "$IN_PLACE" == "true" ]]; then
+    target_panel="$SCRIPT_DIR"
+  elif [[ ! -f "${target_panel}/package.json" && -f "${SCRIPT_DIR}/package.json" ]]; then
+    target_panel="$SCRIPT_DIR"
+  fi
+
+  local tmp_repo=""
+  cleanup_tmp() {
+    if [[ -n "${tmp_repo:-}" && -d "${tmp_repo:-}" ]]; then
+      rm -rf "${tmp_repo}"
+    fi
+  }
+  trap cleanup_tmp RETURN
+
+  log_info "Starting one-click tigergp update (${REPO_URL} @ ${REPO_BRANCH})..."
+
+  local updated="false"
+  local source_dir="$SCRIPT_DIR"
+
+  if [[ -d "${target_panel}/" && -f "${target_panel}/package.json" ]]; then
+    local backup_dir
+    backup_dir="$(backup_panel_state "$target_panel")"
+    log_ok "Saved safety backup to ${backup_dir}"
+
+    if [[ -d "${target_panel}/.git" ]]; then
+      cd "$target_panel"
+      log_info "Pulling latest commits from origin/${REPO_BRANCH}..."
+      git fetch --quiet origin "$REPO_BRANCH" || git fetch --quiet "$REPO_URL" "$REPO_BRANCH"
+      if [[ "$FORCE_UPDATE" == "true" ]]; then
+        git reset --hard "origin/${REPO_BRANCH}"
+      else
+        git pull --ff-only origin "$REPO_BRANCH" || {
+          log_warn "Fast-forward pull skipped due to local changes; falling back to clean GitHub archive sync."
+          tmp_repo="$(mktemp -d)"
+          git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$tmp_repo"
+          sync_repo_to_dir "$tmp_repo" "$target_panel"
+        }
+      fi
+      source_dir="$target_panel"
+    else
+      tmp_repo="$(mktemp -d)"
+      log_info "Cloning latest ${REPO_BRANCH} snapshot from GitHub..."
+      git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$tmp_repo"
+      sync_repo_to_dir "$tmp_repo" "$target_panel"
+      source_dir="$tmp_repo"
+    fi
+
+    cd "$target_panel"
+    log_info "Installing Panel dependencies..."
+    npm install --no-audit --no-fund
+    log_info "Rebuilding Panel client & server..."
+    if ! npm run build; then
+      log_err "Panel build failed! Restoring previous dist/ backup..."
+      if [[ -d "${backup_dir}/dist" ]]; then
+        rm -rf "${target_panel}/dist"
+        cp -a "${backup_dir}/dist" "${target_panel}/dist"
+      fi
+      exit 1
+    fi
+
+    local detected_port
+    detected_port="$(read_env_var "${target_panel}/.env" "PORT")"
+    detected_port="${detected_port:-$PANEL_PORT}"
+
+    if systemctl list-unit-files 2>/dev/null | grep -q "tigergp-panel.service"; then
+      log_info "Restarting tigergp-panel systemd service..."
+      systemctl restart tigergp-panel
+      if check_panel_health "$detected_port"; then
+        log_ok "Panel health check passed on port ${detected_port}."
+      else
+        log_warn "Panel restarted, waiting for health check on port ${detected_port}. Run: journalctl -u tigergp-panel -n 40"
+      fi
+    else
+      log_ok "Panel updated and rebuilt (systemd service not registered; restart your process if running manually)."
+    fi
+
+    local rev="latest"
+    if [[ -d "${target_panel}/.git" ]]; then
+      rev="$(git -C "$target_panel" rev-parse --short HEAD 2>/dev/null || echo 'latest')"
+    fi
+    log_ok "Control Panel updated to ${rev}."
+    updated="true"
+  fi
+
+  if [[ -d "$DAEMON_DIR" && -f "${DAEMON_DIR}/package.json" ]]; then
+    if [[ -z "$tmp_repo" && ! -d "${source_dir}/daemon" ]]; then
+      tmp_repo="$(mktemp -d)"
+      git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$tmp_repo"
+      source_dir="$tmp_repo"
+    fi
+    if [[ -d "${source_dir}/daemon" ]]; then
+      log_info "Updating Node Daemon in ${DAEMON_DIR}..."
+      sync_repo_to_dir "${source_dir}/daemon" "$DAEMON_DIR"
+      cd "$DAEMON_DIR"
+      npm install --no-audit --no-fund
+      npm run build
+      if systemctl list-unit-files 2>/dev/null | grep -q "tigergp-daemon.service"; then
+        systemctl restart tigergp-daemon
+      fi
+      log_ok "Node Daemon updated and restarted."
+      updated="true"
+    fi
+  fi
+
+  if [[ "$updated" == "false" ]]; then
+    log_err "No existing Panel (${target_panel}) or Daemon (${DAEMON_DIR}) installation found to update."
+    exit 1
+  fi
+}
+
 update_existing() {
   local updated="false"
   if [[ -d "$PANEL_DIR" && -f "${PANEL_DIR}/package.json" ]]; then
@@ -634,22 +786,24 @@ interactive_menu() {
   echo -e "  ${CYAN}1)${NC} Install ${BOLD}tigergp Control Panel${NC} (UI + API + Scheduler)"
   echo -e "  ${CYAN}2)${NC} Install ${BOLD}tigergp Node Daemon${NC} (Remote Worker Agent)"
   echo -e "  ${CYAN}3)${NC} Install ${BOLD}Both${NC} (All-in-One Panel + Local Daemon)"
-  echo -e "  ${CYAN}4)${NC} Update Existing Installation"
-  echo -e "  ${CYAN}5)${NC} Create Admin / Owner User"
-  echo -e "  ${CYAN}6)${NC} Restart tigergp Services"
-  echo -e "  ${CYAN}7)${NC} Uninstall systemd Services"
+  echo -e "  ${GOLD}4)${NC} ${BOLD}One-Click Panel Updater${NC} (GitHub Pull + Backup + Rebuild)"
+  echo -e "  ${CYAN}5)${NC} Update from Local Directory"
+  echo -e "  ${CYAN}6)${NC} Create Admin / Owner User"
+  echo -e "  ${CYAN}7)${NC} Restart tigergp Services"
+  echo -e "  ${CYAN}8)${NC} Uninstall systemd Services"
   echo -e "  ${CYAN}0)${NC} Exit"
   echo ""
   local choice=""
-  read -r -p "$(echo -e "${GOLD}Select an option [0-7]: ${NC}")" choice
+  read -r -p "$(echo -e "${GOLD}Select an option [0-8]: ${NC}")" choice
   case "$choice" in
     1) ACTION="panel" ;;
     2) ACTION="daemon" ;;
     3) ACTION="both" ;;
-    4) ACTION="update" ;;
-    5) ACTION="create-admin" ;;
-    6) ACTION="restart" ;;
-    7) ACTION="uninstall" ;;
+    4) ACTION="one-click-update" ;;
+    5) ACTION="update" ;;
+    6) ACTION="create-admin" ;;
+    7) ACTION="restart" ;;
+    8) ACTION="uninstall" ;;
     0) exit 0 ;;
     *) log_err "Invalid selection."; exit 1 ;;
   esac
@@ -661,7 +815,7 @@ main() {
 
   if [[ -z "$ACTION" ]]; then
     if [[ "$NON_INTERACTIVE" == "true" ]]; then
-      log_err "Specify one of --panel, --daemon, --both, --update, --create-admin, --restart, or --uninstall in non-interactive mode."
+      log_err "Specify one of --panel, --daemon, --both, --one-click-update, --update, --create-admin, --restart, or --uninstall in non-interactive mode."
       exit 1
     fi
     interactive_menu
@@ -684,6 +838,10 @@ main() {
       install_panel
       PANEL_URL_VAL="${PANEL_URL_VAL:-http://127.0.0.1:${PANEL_PORT}}"
       install_daemon
+      ;;
+    one-click-update)
+      ensure_nodejs
+      one_click_update
       ;;
     update)
       ensure_nodejs

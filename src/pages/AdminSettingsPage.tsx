@@ -62,7 +62,7 @@ export default function AdminSettingsPage(): React.ReactElement {
   const { user, logout, updateUser } = useAuth();
   const { 
     panelName, panelLogo, panelBackgroundImage, panelBackgroundBlur, 
-    enablePlayit, enableTutorial, enableLoginAnimation, enableRegistration, theme, setTheme, 
+    enablePlayit, enablePinggy, enableTutorial, enableLoginAnimation, enableRegistration, theme, setTheme, 
     enableGoogleLogin, firebaseApiKey, firebaseAuthDomain, firebaseProjectId, 
     firebaseStorageBucket, firebaseMessagingSenderId, firebaseAppId, defaultRuntime, setDefaultRuntime,
     isDevPanel,
@@ -112,6 +112,7 @@ export default function AdminSettingsPage(): React.ReactElement {
   };
   const [newPanelName, setNewPanelName] = useState(panelName);
   const [newEnablePlayit, setNewEnablePlayit] = useState(enablePlayit);
+  const [newEnablePinggy, setNewEnablePinggy] = useState(enablePinggy !== false);
   const [newEnableTutorial, setNewEnableTutorial] = useState(enableTutorial);
   const [newEnableLoginAnimation, setNewEnableLoginAnimation] = useState(enableLoginAnimation);
   const [newEnableRegistration, setNewEnableRegistration] = useState(enableRegistration);
@@ -147,13 +148,31 @@ export default function AdminSettingsPage(): React.ReactElement {
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isUpdatingSystem, setIsUpdatingSystem] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<any>(null);
+  const [updateLogs, setUpdateLogs] = useState<string>("");
+  const [copiedUpdateCmd, setCopiedUpdateCmd] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchUpdateStatus = async () => {
+    try {
+      const res = await axios.get("/api/system/update-status");
+      if (res.data?.logs) setUpdateLogs(res.data.logs);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (user?.role === "admin" || user?.role === "owner") {
+      axios.get("/api/system/update-info").then((res) => setUpdateInfo(res.data)).catch(() => {});
+      fetchUpdateStatus();
+    }
+  }, [user]);
 
   const handleSystemUpdate = async () => {
     try {
       setIsUpdatingSystem(true);
       await axios.post("/api/system/update");
+      setTimeout(fetchUpdateStatus, 1200);
       setIsUpdatingSystem(false);
     } catch (e) {
       alert("Failed to update system. Please check logs.");
@@ -164,6 +183,7 @@ export default function AdminSettingsPage(): React.ReactElement {
   useEffect(() => {
     setNewPanelName(panelName);
     setNewEnablePlayit(enablePlayit);
+    setNewEnablePinggy(enablePinggy !== false);
     setNewEnableTutorial(enableTutorial);
     setNewEnableLoginAnimation(enableLoginAnimation);
     setNewEnableRegistration(enableRegistration);
@@ -177,7 +197,7 @@ export default function AdminSettingsPage(): React.ReactElement {
     setFbAppId(firebaseAppId || "");
     setCustomBgUrlInput(panelBackgroundImage || "");
     setNewDefaultRuntime(defaultRuntime || 'docker');
-  }, [defaultRuntime, panelName, panelBackgroundImage, enablePlayit, enableTutorial, enableLoginAnimation, enableRegistration, theme, setTheme, enableGoogleLogin, firebaseApiKey, firebaseAuthDomain, firebaseProjectId, firebaseStorageBucket, firebaseMessagingSenderId, firebaseAppId]);
+  }, [defaultRuntime, panelName, panelBackgroundImage, enablePlayit, enablePinggy, enableTutorial, enableLoginAnimation, enableRegistration, theme, setTheme, enableGoogleLogin, firebaseApiKey, firebaseAuthDomain, firebaseProjectId, firebaseStorageBucket, firebaseMessagingSenderId, firebaseAppId]);
 
   const handleSaveFirebaseSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -688,6 +708,29 @@ export default function AdminSettingsPage(): React.ReactElement {
               
               <div className="flex items-start justify-between gap-4 p-4 rounded-2xl bg-muted/50 border border-border-subtle">
                 <div>
+                  <h3 className="font-semibold text-foreground text-sm">Pinggy Tunnel Integration</h3>
+                  <p className="text-xs text-muted-foreground mt-1">Allow users to expose Minecraft servers over encrypted Pinggy SSH tunnels (TCP/UDP/HTTP on port 443).</p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer flex-shrink-0 mt-1">
+                  <input 
+                    type="checkbox" 
+                    checked={newEnablePinggy} 
+                    onChange={async (e: any) => {
+                      const val = e.target.checked;
+                      setNewEnablePinggy(val);
+                      try {
+                        await axios.put("/api/system/settings", { enablePinggy: val });
+                        fetchSettings();
+                      } catch (err) { console.error(err); }
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-border peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-cyan-500"></div>
+                </label>
+              </div>
+
+              <div className="flex items-start justify-between gap-4 p-4 rounded-2xl bg-muted/50 border border-border-subtle">
+                <div>
                   <h3 className="font-semibold text-foreground text-sm">Playit Tunnel Integration</h3>
                   <p className="text-xs text-muted-foreground mt-1">Allow users to expose their local servers to the internet using playit.gg tunnels.</p>
                 </div>
@@ -1191,42 +1234,76 @@ export default function AdminSettingsPage(): React.ReactElement {
 
                     <section id="system" className="scroll-mt-24 bg-card border border-border-subtle rounded-2xl p-6 md:p-8 shadow-xl">
                         <h2 className="text-xl font-bold mb-4 flex items-center text-foreground">
-              <RefreshCw className="mr-3 text-theme-500 w-5 h-5" /> System Update
+              <RefreshCw className="mr-3 text-cyan-400 w-5 h-5" /> One-Click Panel Updater
             </h2>
-            <div className="relative z-10">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
+            <div className="relative z-10 space-y-5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3 rounded-xl bg-panel/60 border border-border-subtle">
                   <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Version</div>
-                  <div className="text-sm font-bold font-mono text-theme-500 mt-0.5">v3.0.0</div>
+                  <div className="text-sm font-bold font-mono text-cyan-400 mt-0.5">v{updateInfo?.version || "3.0.0"}</div>
                 </div>
                 <div className="p-3 rounded-xl bg-panel/60 border border-border-subtle">
-                  <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Status</div>
-                  <div className="text-sm font-bold font-mono text-emerald-400 mt-0.5">Up to date</div>
+                  <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Commit</div>
+                  <div className="text-sm font-bold font-mono text-amber-300 mt-0.5">{updateInfo?.commit || "main"}</div>
                 </div>
                 <div className="p-3 rounded-xl bg-panel/60 border border-border-subtle">
-                  <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Main Port</div>
-                  <div className="text-sm font-bold font-mono text-foreground mt-0.5">6767</div>
+                  <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Branch</div>
+                  <div className="text-sm font-bold font-mono text-emerald-400 mt-0.5">{updateInfo?.branch || "main"}</div>
                 </div>
                 <div className="p-3 rounded-xl bg-panel/60 border border-border-subtle">
                   <div className="text-[10px] uppercase font-mono tracking-wider text-muted-foreground">Default Driver</div>
                   <div className="text-sm font-bold font-mono text-foreground mt-0.5 capitalize">{defaultRuntime || "Docker"}</div>
                 </div>
               </div>
-              <p className="text-muted-foreground text-sm mb-6 max-w-2xl">
-                Trigger an automatic update of tigergp. This will run git pull and rebuild the system. The panel will be unavailable for a few seconds during this process.
+              <p className="text-muted-foreground text-sm max-w-2xl">
+                Runs <code className="font-mono text-amber-300">install.sh --one-click-update</code> to back up your <code className="font-mono text-cyan-300">.env</code> &amp; <code className="font-mono text-cyan-300">.data</code>, pull the latest release from GitHub, rebuild the panel (with automatic <code className="font-mono text-cyan-300">dist/</code> rollback on error), and restart active services.
               </p>
-              <button 
-                onClick={handleSystemUpdate}
-                disabled={isUpdatingSystem}
-                className="px-6 py-2.5 bg-theme-600/10 hover:bg-theme-600/20 text-theme-500 font-medium rounded-xl border border-theme-600/20 transition-all shadow-sm flex items-center disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <RefreshCw className={`w-4 h-4 mr-2 \${isUpdatingSystem ? "animate-spin" : ""}`} />
-                {isUpdatingSystem ? "Updating System..." : "Update Panel"}
-              </button>
+
+              <div className="p-3.5 rounded-xl bg-[#040e1a] border border-cyan-500/25 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-cyan-300">One-Click CLI Updater Command</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cmd = updateInfo?.oneClickCommand || "curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigergame-panel/main/install.sh | sudo bash -s -- --one-click-update";
+                      navigator.clipboard.writeText(cmd);
+                      setCopiedUpdateCmd(true);
+                      setTimeout(() => setCopiedUpdateCmd(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 text-[11px] font-mono cursor-pointer"
+                  >
+                    {copiedUpdateCmd ? <Check className="w-3 h-3 text-emerald-300" /> : <RefreshCw className="w-3 h-3" />}
+                    {copiedUpdateCmd ? "Copied!" : "Copy Command"}
+                  </button>
+                </div>
+                <code className="block text-[11px] font-mono text-amber-200/90 break-all">
+                  {updateInfo?.oneClickCommand || "curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigergame-panel/main/install.sh | sudo bash -s -- --one-click-update"}
+                </code>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button 
+                  type="button"
+                  onClick={handleSystemUpdate}
+                  disabled={isUpdatingSystem}
+                  className="px-6 py-2.5 bg-gradient-to-r from-blue-600 via-cyan-500 to-emerald-500 hover:from-blue-500 hover:to-emerald-400 border border-amber-400/35 text-white font-semibold rounded-xl transition-all shadow-md flex items-center disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 mr-2 ${isUpdatingSystem ? "animate-spin" : ""}`} />
+                  {isUpdatingSystem ? "Updating System..." : "One-Click Update Panel"}
+                </button>
+                <button
+                  type="button"
+                  onClick={fetchUpdateStatus}
+                  className="px-4 py-2.5 rounded-xl bg-[#040e1a] hover:bg-cyan-500/10 border border-cyan-500/25 text-cyan-200 text-xs font-mono cursor-pointer"
+                >
+                  Refresh Logs
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#020810] border border-cyan-500/20 p-3 font-mono text-[11px] text-cyan-100/80 max-h-44 overflow-y-auto whitespace-pre-wrap">
+                {updateLogs || "No update log yet. Click 'One-Click Update Panel' or run install.sh --one-click-update."}
+              </div>
             </div>
-          
-            
-                    
                     </section>
 
               </div>

@@ -7,12 +7,14 @@ import serverRoutes from "./servers.js";
 import systemRoutes from "./system.js";
 import apiKeyRoutes from "./api-keys.js";
 import nodeRoutes from "./nodes.js";
+import aiRoutes from "./ai.js";
 
 router.use("/auth", authRoutes);
 router.use("/servers", serverRoutes);
 router.use("/system", systemRoutes);
 router.use("/admin/api-keys", apiKeyRoutes);
 router.use("/nodes", nodeRoutes);
+router.use("/ai", aiRoutes);
 
 router.get("/health", (req, res) => {
   res.json({
@@ -33,6 +35,7 @@ router.get("/settings", async (req, res) => {
     panelBackgroundImage: settings.panelBackgroundImage || "",
     panelBackgroundBlur: settings.panelBackgroundBlur !== undefined ? settings.panelBackgroundBlur : 10,
     enablePlayit: settings.enablePlayit !== undefined ? settings.enablePlayit : false,
+    enablePinggy: settings.enablePinggy !== undefined ? settings.enablePinggy : true,
     enableTutorial: settings.enableTutorial !== undefined ? settings.enableTutorial : true,
     enableLoginAnimation: settings.enableLoginAnimation !== undefined ? settings.enableLoginAnimation : true,
     enableRegistration: settings.enableRegistration !== undefined ? settings.enableRegistration : true,

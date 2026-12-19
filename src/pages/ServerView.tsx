@@ -15,14 +15,15 @@ import ModManager from "../components/ModManager";
 import SubUsersManager from "../components/SubUsersManager";
 import ServerSFTP from "../components/ServerSFTP";
 import PlayitTunnel from "./PlayitTunnel";
+import PinggyTunnel from "./PinggyTunnel";
 import { Puzzle, Box, Network } from "lucide-react";
-import { Settings, Globe } from "lucide-react";
+import { Settings, Globe, Radio } from "lucide-react";
 import { useSettings } from "../context/SettingsContext";
 
 
 export default function ServerView() {
   const { id } = useParams();
-  const { enablePlayit } = useSettings();
+  const { enablePlayit, enablePinggy } = useSettings();
   const [server, setServer] = useState<any>(null);
   const [totalSystemRam, setTotalSystemRam] = useState<number>(0);
   const [showRamWarning, setShowRamWarning] = useState(false);
@@ -143,6 +144,12 @@ export default function ServerView() {
     { name: "Settings", path: `/servers/${id}/settings`, exactPath: "settings", icon: <Settings size={18} /> },
     { name: "Backup", path: `/servers/${id}/backup`, exactPath: "backup", icon: <Archive size={18} /> }
   );
+
+  if (enablePinggy !== false) {
+    tabs.push(
+      { name: "Pinggy Tunnel", path: `/servers/${id}/pinggy`, exactPath: "pinggy", icon: <Radio size={18} /> }
+    );
+  }
 
   if (enablePlayit) {
     tabs.push(
@@ -357,6 +364,7 @@ export default function ServerView() {
              <Route path="/backup" element={<ServerBackups serverId={id!} />} />
              <Route path="/plugins" element={<PluginManager serverId={id!} server={server} />} />
              <Route path="/mods" element={<ModManager serverId={id!} server={server} />} />
+             {enablePinggy !== false && <Route path="/pinggy" element={<PinggyTunnel serverId={id!} defaultPort={Number(server.port) || 25565} />} />}
              {enablePlayit && <Route path="/playit" element={<PlayitTunnel serverId={id!} />} />}
            </Routes>
         </div>
