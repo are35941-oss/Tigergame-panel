@@ -1,7 +1,7 @@
 import { listAllNodes, markStaleNodesOffline, recordNodeHeartbeat } from "./nodeStore.js";
 import { nodeDaemonClient } from "./nodeClient.js";
 
-const POLL_INTERVAL_MS = 15_000;
+const POLL_INTERVAL_MS = 10_000;
 let timer: NodeJS.Timeout | null = null;
 let isPolling = false;
 
@@ -13,6 +13,16 @@ export async function pollRemoteNodesOnce(): Promise<void> {
     await Promise.allSettled(
       nodes.map(async (node) => {
         if (node.status === "maintenance") return;
+        // Agent-mode nodes connect outbound via WebSocket or HTTP push; only pull-daemon nodes are polled actively
+        if (
+          !node.fqdn_or_ip ||
+          node.fqdn_or_ip === "auto" ||
+          node.fqdn_or_ip === "pending" ||
+          node.connection_mode === "websocket" ||
+          node.connection_mode === "http"
+        ) {
+          return;
+        }
         try {
           const health = await nodeDaemonClient.getHealth(node);
           await recordNodeHeartbeat(node.id, {
@@ -22,10 +32,13 @@ export async function pollRemoteNodesOnce(): Promise<void> {
             free_disk_mb: health.freeDiskMb,
             total_cpu_cores: health.cpuCores,
             cpu_usage_pct: health.cpuUsagePct,
+            uptime_sec: health.uptimeSeconds,
+            hostname: health.hostname,
+            connection_mode: "daemon",
             os_info: health.os,
           });
         } catch {
-          // Missed ping handled cleanly by markStaleNodesOffline after threshold
+          // Missed ping handled cleanly by markStaleNodesOffline after 30s threshold
         }
       })
     );
@@ -42,7 +55,6 @@ export function startNodeHeartbeatMonitor(): void {
   timer = setInterval(() => {
     pollRemoteNodesOnce().catch(() => {});
   }, POLL_INTERVAL_MS);
-  // Perform non-blocking initial sweep shortly after boot
   setTimeout(() => {
     pollRemoteNodesOnce().catch(() => {});
   }, 3000);

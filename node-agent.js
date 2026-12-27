@@ -1,0 +1,395 @@
+#!/usr/bin/env node
+/**
+ * TigerGP Standalone Multi-Node Worker Agent (Zero Dependencies)
+ * Connects any external Linux/macOS/Windows server to a TigerGP Panel
+ * using ONLY PANEL_URL and NODE_TOKEN.
+ *
+ * Works identically in both ESM ("type": "module") and CommonJS directories.
+ *
+ * Usage:
+ *   node node-agent.js --panel https://panel.example.com --token tgnd_xxx
+ *   PANEL_URL=https://panel.example.com NODE_TOKEN=tgnd_xxx node node-agent.js
+ */
+
+(async () => {
+  const os = await import("node:os");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const http = await import("node:http");
+  const https = await import("node:https");
+
+  const AGENT_VERSION = "1.0.0";
+  const DEFAULT_HEARTBEAT_MS = 12000;
+  const MIN_HEARTBEAT_MS = 5000;
+  const MAX_HEARTBEAT_MS = 25000;
+
+  function loadDotEnv() {
+    const envFiles = [
+      path.join(process.cwd(), ".env.agent"),
+      path.join(process.cwd(), ".env"),
+    ];
+    for (const file of envFiles) {
+      try {
+        if (!fs.existsSync(file)) continue;
+        const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          const eq = line.indexOf("=");
+          if (eq <= 0) continue;
+          const key = line.slice(0, eq).trim();
+          let val = line.slice(eq + 1).trim();
+          if (
+            (val.startsWith('"') && val.endsWith('"')) ||
+            (val.startsWith("'") && val.endsWith("'"))
+          ) {
+            val = val.slice(1, -1);
+          }
+          if (!(key in process.env)) {
+            process.env[key] = val;
+          }
+        }
+      } catch {
+        // ignore unreadable .env
+      }
+    }
+  }
+
+  function parseArgs(argv) {
+    const result = {};
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if ((arg === "--panel" || arg === "-p") && argv[i + 1]) {
+        result.panel = argv[++i];
+      } else if (arg.startsWith("--panel=")) {
+        result.panel = arg.slice(8);
+      } else if ((arg === "--token" || arg === "-t") && argv[i + 1]) {
+        result.token = argv[++i];
+      } else if (arg.startsWith("--token=")) {
+        result.token = arg.slice(8);
+      } else if ((arg === "--interval" || arg === "-i") && argv[i + 1]) {
+        result.interval = Number(argv[++i]);
+      } else if (arg.startsWith("--interval=")) {
+        result.interval = Number(arg.slice(11));
+      } else if (arg === "--http-only") {
+        result.httpOnly = true;
+      } else if (arg === "--help" || arg === "-h") {
+        result.help = true;
+      }
+    }
+    return result;
+  }
+
+  loadDotEnv();
+  const cli = parseArgs(process.argv.slice(2));
+
+  if (cli.help) {
+    console.log(
+      [
+        "TigerGP Multi-Node Agent",
+        "",
+        "Usage:",
+        "  node node-agent.js --panel <PANEL_URL> --token <NODE_TOKEN> [--interval 12] [--http-only]",
+        "",
+        "Environment variables:",
+        "  PANEL_URL   Panel base URL (e.g. https://panel.example.com)",
+        "  NODE_TOKEN  Unique token generated for this node in TigerGP",
+      ].join("\n")
+    );
+    process.exit(0);
+  }
+
+  const rawPanelUrl = String(cli.panel || process.env.PANEL_URL || "").trim().replace(/\/+$/, "");
+  const nodeToken = String(cli.token || process.env.NODE_TOKEN || process.env.DAEMON_TOKEN || "").trim();
+  const requestedMs = Number(cli.interval ? cli.interval * 1000 : process.env.HEARTBEAT_INTERVAL_MS || DEFAULT_HEARTBEAT_MS);
+  const heartbeatIntervalMs = Number.isFinite(requestedMs)
+    ? Math.min(MAX_HEARTBEAT_MS, Math.max(MIN_HEARTBEAT_MS, Math.round(requestedMs)))
+    : DEFAULT_HEARTBEAT_MS;
+
+  if (!rawPanelUrl || !/^https?:\/\/.+/i.test(rawPanelUrl)) {
+    console.error("[tigergp-agent] Missing or invalid PANEL_URL. Pass --panel https://your-panel.com or set PANEL_URL.");
+    process.exit(1);
+  }
+  if (!nodeToken) {
+    console.error("[tigergp-agent] Missing NODE_TOKEN. Pass --token YOUR_TOKEN or set NODE_TOKEN.");
+    process.exit(1);
+  }
+
+  const panelUrl = new URL(rawPanelUrl);
+  const wsProtocol = panelUrl.protocol === "https:" ? "wss:" : "ws:";
+  const wsEndpoint = `${wsProtocol}//${panelUrl.host}${panelUrl.pathname.replace(/\/+$/, "")}/ws/node-agent?token=${encodeURIComponent(nodeToken)}`;
+  const httpHeartbeatUrl = `${panelUrl.origin}${panelUrl.pathname.replace(/\/+$/, "")}/api/nodes/heartbeat`;
+  const httpDisconnectUrl = `${panelUrl.origin}${panelUrl.pathname.replace(/\/+$/, "")}/api/nodes/agent/disconnect`;
+
+  function snapshotCpuTimes() {
+    const cpus = os.cpus() || [];
+    let idle = 0;
+    let total = 0;
+    for (const cpu of cpus) {
+      const t = cpu.times;
+      idle += t.idle;
+      total += t.user + t.nice + t.sys + t.irq + t.idle;
+    }
+    return { idle, total, cores: cpus.length || 1 };
+  }
+
+  function measureCpuUsagePct() {
+    return new Promise((resolve) => {
+      const start = snapshotCpuTimes();
+      setTimeout(() => {
+        const end = snapshotCpuTimes();
+        const idleDiff = end.idle - start.idle;
+        const totalDiff = end.total - start.total;
+        if (totalDiff <= 0) {
+          const loadPct = Math.min(100, Math.round((os.loadavg()[0] / start.cores) * 1000) / 10);
+          return resolve(loadPct);
+        }
+        const usage = Math.max(0, Math.min(100, ((totalDiff - idleDiff) / totalDiff) * 100));
+        resolve(Math.round(usage * 10) / 10);
+      }, 250);
+    });
+  }
+
+  function getPrimaryLocalIp() {
+    const nets = os.networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const net of nets[name] || []) {
+        if (net && net.family === "IPv4" && !net.internal) {
+          return net.address;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async function collectTelemetry(mode) {
+    const cpuUsagePct = await measureCpuUsagePct();
+    const totalMemMb = Math.max(128, Math.round(os.totalmem() / (1024 * 1024)));
+    const freeMemMb = Math.max(0, Math.round(os.freemem() / (1024 * 1024)));
+    return {
+      total_memory_mb: totalMemMb,
+      free_memory_mb: freeMemMb,
+      total_cpu_cores: Math.max(1, (os.cpus() || []).length),
+      cpu_usage_pct: cpuUsagePct,
+      uptime_sec: Math.floor(os.uptime()),
+      hostname: os.hostname(),
+      os_info: `${os.type()} ${os.release()} (${os.arch()})`,
+      agent_version: AGENT_VERSION,
+      connection_mode: mode,
+      reported_ip: getPrimaryLocalIp(),
+    };
+  }
+
+  function postJson(targetUrl, bodyObj) {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(targetUrl);
+      const client = parsed.protocol === "https:" ? https : http;
+      const payload = JSON.stringify(bodyObj || {});
+      const req = client.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+          path: parsed.pathname + parsed.search,
+          method: "POST",
+          timeout: 8000,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+            Authorization: `Bearer ${nodeToken}`,
+          },
+        },
+        (res) => {
+          let data = "";
+          res.on("data", (chunk) => {
+            data += chunk;
+          });
+          res.on("end", () => {
+            let json = null;
+            try {
+              json = JSON.parse(data);
+            } catch {
+              // ignore non-json
+            }
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(json || { success: true });
+            } else {
+              const err = new Error((json && json.error) || `HTTP ${res.statusCode}`);
+              err.statusCode = res.statusCode;
+              reject(err);
+            }
+          });
+        }
+      );
+      req.on("timeout", () => {
+        req.destroy(new Error("HTTP request timeout"));
+      });
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+  }
+
+  let shuttingDown = false;
+  let activeWs = null;
+  let heartbeatTimer = null;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+  let wsFailures = 0;
+
+  function clearTimers() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  async function sendHttpHeartbeat() {
+    const stats = await collectTelemetry("http");
+    const res = await postJson(httpHeartbeatUrl, stats);
+    reconnectAttempt = 0;
+    return res;
+  }
+
+  function startHttpFallbackLoop(reason) {
+    if (shuttingDown) return;
+    clearTimers();
+    console.log(`[tigergp-agent] Active HTTP heartbeat mode (${reason}) every ${Math.round(heartbeatIntervalMs / 1000)}s -> ${httpHeartbeatUrl}`);
+
+    const tick = async () => {
+      if (shuttingDown) return;
+      try {
+        await sendHttpHeartbeat();
+      } catch (err) {
+        console.error(`[tigergp-agent] Heartbeat failed: ${err.message}`);
+        if (err.statusCode === 401) {
+          console.error("[tigergp-agent] Panel rejected NODE_TOKEN (401 Unauthorized). Check your token.");
+        }
+      }
+    };
+
+    void tick();
+    heartbeatTimer = setInterval(() => void tick(), heartbeatIntervalMs);
+
+    // Periodically try upgrading back to WebSocket if supported
+    if (!cli.httpOnly && typeof globalThis.WebSocket === "function") {
+      reconnectTimer = setTimeout(() => {
+        if (!shuttingDown) {
+          wsFailures = 0;
+          connectWebSocket();
+        }
+      }, 60000);
+    }
+  }
+
+  function scheduleWsReconnect() {
+    if (shuttingDown) return;
+    clearTimers();
+    wsFailures += 1;
+    if (wsFailures >= 3) {
+      startHttpFallbackLoop("WebSocket unavailable; using HTTP fallback");
+      return;
+    }
+    const delayMs = Math.min(15000, 2000 * Math.pow(2, reconnectAttempt));
+    reconnectAttempt += 1;
+    console.log(`[tigergp-agent] Reconnecting WebSocket in ${Math.round(delayMs / 1000)}s...`);
+    reconnectTimer = setTimeout(() => {
+      if (!shuttingDown) connectWebSocket();
+    }, delayMs);
+  }
+
+  function connectWebSocket() {
+    if (shuttingDown) return;
+    if (cli.httpOnly || typeof globalThis.WebSocket !== "function") {
+      startHttpFallbackLoop(cli.httpOnly ? "--http-only flag" : `Node ${process.version} without native WebSocket`);
+      return;
+    }
+
+    clearTimers();
+    console.log(`[tigergp-agent] Connecting to TigerGP Panel -> ${panelUrl.origin} ...`);
+
+    let ws;
+    try {
+      ws = new globalThis.WebSocket(wsEndpoint);
+    } catch (err) {
+      console.error(`[tigergp-agent] WebSocket init error: ${err.message}`);
+      scheduleWsReconnect();
+      return;
+    }
+    activeWs = ws;
+
+    ws.addEventListener("open", async () => {
+      if (shuttingDown) return;
+      reconnectAttempt = 0;
+      wsFailures = 0;
+      console.log(`[tigergp-agent] Connected via WebSocket! Heartbeat interval: ${Math.round(heartbeatIntervalMs / 1000)}s`);
+
+      const push = async () => {
+        if (shuttingDown || ws.readyState !== 1) return;
+        try {
+          const stats = await collectTelemetry("websocket");
+          ws.send(JSON.stringify({ type: "heartbeat", payload: stats }));
+        } catch (err) {
+          console.error(`[tigergp-agent] Telemetry send failed: ${err.message}`);
+        }
+      };
+
+      await push();
+      heartbeatTimer = setInterval(() => void push(), heartbeatIntervalMs);
+    });
+
+    ws.addEventListener("message", (event) => {
+      try {
+        const msg = JSON.parse(String(event.data || "{}"));
+        if (msg.type === "welcome") {
+          console.log(`[tigergp-agent] Authenticated as node '${msg.nodeName}' (${msg.nodeId}) -> ONLINE`);
+        }
+      } catch {
+        // ignore malformed message
+      }
+    });
+
+    ws.addEventListener("close", (event) => {
+      if (activeWs === ws) activeWs = null;
+      if (shuttingDown) return;
+      console.warn(`[tigergp-agent] WebSocket disconnected (code ${event.code || 1006}).`);
+      scheduleWsReconnect();
+    });
+
+    ws.addEventListener("error", () => {
+      // 'close' fires right after error
+    });
+  }
+
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[tigergp-agent] Received ${signal}. Marking node offline...`);
+    clearTimers();
+
+    if (activeWs && activeWs.readyState === 1) {
+      try {
+        activeWs.send(JSON.stringify({ type: "offline" }));
+        activeWs.close(1000, "Agent stopping");
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      await postJson(httpDisconnectUrl, { reason: signal });
+    } catch {
+      // best effort
+    }
+    process.exit(0);
+  }
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+  console.log(`[tigergp-agent] v${AGENT_VERSION} starting (host: ${os.hostname()}, cores: ${os.cpus().length}, RAM: ${Math.round(os.totalmem() / 1048576)} MB)`);
+  connectWebSocket();
+})();

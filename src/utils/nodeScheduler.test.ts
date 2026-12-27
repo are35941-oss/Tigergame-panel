@@ -85,15 +85,39 @@ test("expandPortRange prevents duplicate port conflicts on the same node/IP", ()
   assert.deepEqual(skipped, [25566]);
 });
 
-test("evaluateNodeHealthStatus marks missed heartbeats offline and preserves maintenance", () => {
+test("evaluateNodeHealthStatus marks missed heartbeats offline (30s), handles disconnect, and preserves maintenance", () => {
   const now = Date.now();
   assert.equal(
     evaluateNodeHealthStatus({ status: "online", last_heartbeat_at: new Date(now - 10_000).toISOString() }, now),
     "online"
   );
   assert.equal(
-    evaluateNodeHealthStatus({ status: "online", last_heartbeat_at: new Date(now - 60_000).toISOString() }, now),
+    evaluateNodeHealthStatus({ status: "online", last_heartbeat_at: new Date(now - 35_000).toISOString() }, now),
     "offline"
+  );
+  // Instant offline when disconnected_at >= last_heartbeat_at even within 30s
+  assert.equal(
+    evaluateNodeHealthStatus(
+      {
+        status: "offline",
+        last_heartbeat_at: new Date(now - 5_000).toISOString(),
+        disconnected_at: new Date(now - 1_000).toISOString(),
+      },
+      now
+    ),
+    "offline"
+  );
+  // Reconnect heartbeat newer than disconnected_at brings node online
+  assert.equal(
+    evaluateNodeHealthStatus(
+      {
+        status: "online",
+        last_heartbeat_at: new Date(now).toISOString(),
+        disconnected_at: new Date(now - 5_000).toISOString(),
+      },
+      now
+    ),
+    "online"
   );
   assert.equal(
     evaluateNodeHealthStatus({ status: "maintenance", last_heartbeat_at: new Date(now - 120_000).toISOString() }, now),

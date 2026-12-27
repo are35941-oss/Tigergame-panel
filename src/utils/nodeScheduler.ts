@@ -1,4 +1,5 @@
 export type NodeStatus = "online" | "offline" | "maintenance";
+export type NodeConnectionMode = "websocket" | "http" | "daemon";
 
 export interface NodeRecord {
   id: string;
@@ -14,10 +15,15 @@ export interface NodeRecord {
   free_memory_mb?: number;
   free_disk_mb?: number;
   cpu_usage_pct?: number;
+  uptime_sec?: number;
+  hostname?: string;
+  agent_version?: string;
+  connection_mode?: NodeConnectionMode;
   os_info?: string;
   location: string;
   status: NodeStatus;
   last_heartbeat_at: string | null;
+  disconnected_at?: string | null;
   isLocal?: boolean;
   createdAt?: string;
 }
@@ -56,10 +62,10 @@ export interface ScheduleResult {
   availableDiskMb: number;
 }
 
-export const HEARTBEAT_OFFLINE_THRESHOLD_MS = 45_000;
+export const HEARTBEAT_OFFLINE_THRESHOLD_MS = 30_000;
 
 export function evaluateNodeHealthStatus(
-  node: Pick<NodeRecord, "status" | "last_heartbeat_at" | "isLocal">,
+  node: Pick<NodeRecord, "status" | "last_heartbeat_at" | "disconnected_at" | "isLocal">,
   nowMs: number = Date.now(),
   offlineThresholdMs: number = HEARTBEAT_OFFLINE_THRESHOLD_MS
 ): NodeStatus {
@@ -68,6 +74,14 @@ export function evaluateNodeHealthStatus(
   if (!node.last_heartbeat_at) return "offline";
   const lastPingMs = new Date(node.last_heartbeat_at).getTime();
   if (Number.isNaN(lastPingMs)) return "offline";
+
+  if (node.disconnected_at) {
+    const disconnectedMs = new Date(node.disconnected_at).getTime();
+    if (!Number.isNaN(disconnectedMs) && disconnectedMs >= lastPingMs) {
+      return "offline";
+    }
+  }
+
   return nowMs - lastPingMs <= offlineThresholdMs ? "online" : "offline";
 }
 

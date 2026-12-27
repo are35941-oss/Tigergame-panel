@@ -5,6 +5,7 @@ import {
   evaluateNodeHealthStatus,
   expandPortRange,
   NodeAllocation,
+  NodeConnectionMode,
   NodeRecord,
   NodeStatus,
 } from "../../utils/nodeScheduler.js";
@@ -37,6 +38,10 @@ export interface PublicNodeDTO {
   free_memory_mb?: number;
   free_disk_mb?: number;
   cpu_usage_pct?: number;
+  uptime_sec?: number;
+  node_hostname?: string;
+  agent_version?: string;
+  connection_mode?: NodeConnectionMode;
   os_info?: string;
   location: string;
   status: NodeStatus;
@@ -137,6 +142,10 @@ export function toPublicNode(node: NodeRecord, allocations: NodeAllocation[] = [
     free_memory_mb: node.free_memory_mb,
     free_disk_mb: node.free_disk_mb,
     cpu_usage_pct: node.cpu_usage_pct,
+    uptime_sec: node.uptime_sec,
+    node_hostname: node.hostname,
+    agent_version: node.agent_version,
+    connection_mode: node.connection_mode,
     os_info: node.os_info,
     location: node.location || "Default",
     status: evaluateNodeHealthStatus(node),
@@ -181,7 +190,7 @@ export function resolveDaemonCredentials(node: NodeRecord): { baseUrl: string; t
 
 export async function createRemoteNode(input: {
   name: string;
-  fqdn_or_ip: string;
+  fqdn_or_ip?: string;
   daemon_port?: number;
   use_ssl?: boolean;
   total_memory_mb?: number;
@@ -192,10 +201,14 @@ export async function createRemoteNode(input: {
   defaultPortRangeStart?: number;
   defaultPortRangeEnd?: number;
 }): Promise<{ node: PublicNodeDTO; setupToken: string; createdAllocations: NodeAllocation[] }> {
-  const fqdn = String(input.fqdn_or_ip || "").trim();
+  const rawFqdn = String(input.fqdn_or_ip || "").trim();
+  const isAutoHost = !rawFqdn || rawFqdn.toLowerCase() === "auto" || rawFqdn.toLowerCase() === "pending";
+  const fqdn = isAutoHost ? "auto" : rawFqdn;
   const daemonPort = Number(input.daemon_port || 8080);
   const useSsl = Boolean(input.use_ssl);
-  buildSafeDaemonBaseUrl(fqdn, daemonPort, useSsl);
+  if (!isAutoHost) {
+    buildSafeDaemonBaseUrl(fqdn, daemonPort, useSsl);
+  }
 
   const rawToken = input.customToken?.trim() || generateDaemonToken();
   const node: NodeRecord = {
@@ -212,6 +225,7 @@ export async function createRemoteNode(input: {
     location: String(input.location || "Global").trim(),
     status: "offline",
     last_heartbeat_at: null,
+    disconnected_at: null,
     createdAt: new Date().toISOString(),
   };
 
@@ -223,7 +237,7 @@ export async function createRemoteNode(input: {
   if (input.defaultPortRangeStart && input.defaultPortRangeEnd) {
     const res = await addNodeAllocations(
       node.id,
-      fqdn,
+      isAutoHost ? "0.0.0.0" : fqdn,
       Number(input.defaultPortRangeStart),
       Number(input.defaultPortRangeEnd)
     );
@@ -258,10 +272,14 @@ export async function updateRemoteNode(
   if (idx === -1) return null;
 
   const existing = nodes[idx];
-  const nextFqdn = updates.fqdn_or_ip !== undefined ? updates.fqdn_or_ip.trim() : existing.fqdn_or_ip;
+  const rawNextFqdn = updates.fqdn_or_ip !== undefined ? updates.fqdn_or_ip.trim() : existing.fqdn_or_ip;
+  const isAutoHost = !rawNextFqdn || rawNextFqdn.toLowerCase() === "auto" || rawNextFqdn.toLowerCase() === "pending";
+  const nextFqdn = isAutoHost ? "auto" : rawNextFqdn;
   const nextPort = updates.daemon_port !== undefined ? Number(updates.daemon_port) : existing.daemon_port;
   const nextSsl = updates.use_ssl !== undefined ? Boolean(updates.use_ssl) : Boolean(existing.use_ssl);
-  buildSafeDaemonBaseUrl(nextFqdn, nextPort, nextSsl);
+  if (!isAutoHost) {
+    buildSafeDaemonBaseUrl(nextFqdn, nextPort, nextSsl);
+  }
 
   const updated: NodeRecord = {
     ...existing,
@@ -316,6 +334,19 @@ export async function deleteRemoteNode(nodeId: string): Promise<{ deleted: boole
   return { deleted: true };
 }
 
+function clampOptionalNumber(value: unknown, min: number, max: number): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.min(max, Math.max(min, n));
+}
+
+function cleanOptionalString(value: unknown, maxLen = 120): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
 export async function recordNodeHeartbeat(
   nodeId: string,
   telemetry: {
@@ -325,6 +356,11 @@ export async function recordNodeHeartbeat(
     free_disk_mb?: number;
     total_cpu_cores?: number;
     cpu_usage_pct?: number;
+    uptime_sec?: number;
+    hostname?: string;
+    agent_version?: string;
+    connection_mode?: NodeConnectionMode;
+    reported_ip?: string;
     os_info?: string;
   }
 ): Promise<NodeRecord | null> {
@@ -333,17 +369,61 @@ export async function recordNodeHeartbeat(
   if (idx === -1) return null;
 
   const current = nodes[idx];
+  const totalMem = clampOptionalNumber(telemetry.total_memory_mb, 128, 16_777_216);
+  const freeMem = clampOptionalNumber(telemetry.free_memory_mb, 0, 16_777_216);
+  const totalDisk = clampOptionalNumber(telemetry.total_disk_mb, 256, 1_000_000_000);
+  const freeDisk = clampOptionalNumber(telemetry.free_disk_mb, 0, 1_000_000_000);
+  const cpuCores = clampOptionalNumber(telemetry.total_cpu_cores, 1, 1024);
+  const cpuUsage = clampOptionalNumber(telemetry.cpu_usage_pct, 0, 100);
+  const uptimeSec = clampOptionalNumber(telemetry.uptime_sec, 0, 1_000_000_000);
+  const hostname = cleanOptionalString(telemetry.hostname, 128);
+  const osInfo = cleanOptionalString(telemetry.os_info, 160);
+  const agentVersion = cleanOptionalString(telemetry.agent_version, 40);
+  const reportedIp = cleanOptionalString(telemetry.reported_ip, 128);
+  const mode =
+    telemetry.connection_mode === "websocket" || telemetry.connection_mode === "http" || telemetry.connection_mode === "daemon"
+      ? telemetry.connection_mode
+      : current.connection_mode;
+
+  const shouldPopulateFqdn =
+    (!current.fqdn_or_ip || current.fqdn_or_ip === "auto" || current.fqdn_or_ip === "pending") &&
+    reportedIp &&
+    !/[\s/@?\\#]/.test(reportedIp);
+
   const updated: NodeRecord = {
     ...current,
-    total_memory_mb: telemetry.total_memory_mb || current.total_memory_mb,
-    free_memory_mb: telemetry.free_memory_mb ?? current.free_memory_mb,
-    total_disk_mb: telemetry.total_disk_mb || current.total_disk_mb,
-    free_disk_mb: telemetry.free_disk_mb ?? current.free_disk_mb,
-    total_cpu_cores: telemetry.total_cpu_cores || current.total_cpu_cores,
-    cpu_usage_pct: telemetry.cpu_usage_pct ?? current.cpu_usage_pct,
-    os_info: telemetry.os_info || current.os_info,
+    fqdn_or_ip: shouldPopulateFqdn ? reportedIp! : current.fqdn_or_ip,
+    total_memory_mb: totalMem ? Math.round(totalMem) : current.total_memory_mb,
+    free_memory_mb: freeMem !== undefined ? Math.round(freeMem) : current.free_memory_mb,
+    total_disk_mb: totalDisk ? Math.round(totalDisk) : current.total_disk_mb,
+    free_disk_mb: freeDisk !== undefined ? Math.round(freeDisk) : current.free_disk_mb,
+    total_cpu_cores: cpuCores ? Math.round(cpuCores) : current.total_cpu_cores,
+    cpu_usage_pct: cpuUsage !== undefined ? Math.round(cpuUsage * 10) / 10 : current.cpu_usage_pct,
+    uptime_sec: uptimeSec !== undefined ? Math.round(uptimeSec) : current.uptime_sec,
+    hostname: hostname || current.hostname,
+    agent_version: agentVersion || current.agent_version,
+    connection_mode: mode,
+    os_info: osInfo || current.os_info,
     last_heartbeat_at: new Date().toISOString(),
+    disconnected_at: null,
     status: current.status === "maintenance" ? "maintenance" : "online",
+  };
+
+  nodes[idx] = updated;
+  await writeJSON(NODES_FILE, nodes);
+  return updated;
+}
+
+export async function markNodeDisconnected(nodeId: string): Promise<NodeRecord | null> {
+  const nodes = await readStoredNodes();
+  const idx = nodes.findIndex((n) => n.id === nodeId);
+  if (idx === -1) return null;
+
+  const current = nodes[idx];
+  const updated: NodeRecord = {
+    ...current,
+    disconnected_at: new Date().toISOString(),
+    status: current.status === "maintenance" ? "maintenance" : "offline",
   };
 
   nodes[idx] = updated;

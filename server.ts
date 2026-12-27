@@ -12,6 +12,7 @@ const app = express();
 const httpServer = createServer(app);
 export const io = new SocketIOServer(httpServer, {
   cors: { origin: "*" },
+  destroyUpgrade: false,
 });
 app.set("io", io);
 
@@ -35,6 +36,9 @@ import { attachContainerSocket, getContainerLogs } from "./src/server/services/d
 import { panelEvents } from "./src/server/events.js";
 import { getLocalServerLogs } from "./src/server/services/local.js";
 import { startNodeHeartbeatMonitor } from "./src/server/services/nodeMonitor.js";
+import { attachNodeAgentWebSocket } from "./src/server/services/nodeAgentGateway.js";
+
+attachNodeAgentWebSocket(httpServer);
 
 panelEvents.on("log", (serverId: string, logData: string) => {
   io.to(`server_${serverId}`).emit("log", logData);

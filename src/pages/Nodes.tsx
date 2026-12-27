@@ -218,6 +218,9 @@ export default function Nodes() {
     nodeName: string;
     setupToken: string;
     snippet: string;
+    agentEnvSnippet?: string;
+    oneLineCommand?: string;
+    remoteOneLineCommand?: string;
   } | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
@@ -245,7 +248,7 @@ export default function Nodes() {
 
   useEffect(() => {
     fetchNodes();
-    const iv = setInterval(() => fetchNodes(true), 12000);
+    const iv = setInterval(() => fetchNodes(true), 5000);
     return () => clearInterval(iv);
   }, []);
 
@@ -283,13 +286,13 @@ export default function Nodes() {
     setEditingNode(node);
     setFormData({
       name: node.name || "",
-      fqdn_or_ip: node.fqdn_or_ip || "",
+      fqdn_or_ip: node.fqdn_or_ip === "auto" || node.fqdn_or_ip === "pending" ? "" : (node.fqdn_or_ip || ""),
       daemon_port: node.daemon_port || 8080,
       use_ssl: Boolean(node.use_ssl),
       total_memory_mb: node.total_memory_mb || 8192,
       total_disk_mb: node.total_disk_mb || 51200,
       total_cpu_cores: node.total_cpu_cores || 4,
-      location: node.location || "Default",
+      location: node.location || "Global",
       defaultPortRangeStart: 25565,
       defaultPortRangeEnd: 25565,
     });
@@ -299,18 +302,25 @@ export default function Nodes() {
   const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    const payload = {
+      ...formData,
+      fqdn_or_ip: formData.fqdn_or_ip.trim() || "auto",
+    };
     try {
       if (editingNode) {
-        await axios.put(`/api/nodes/${editingNode.id}`, formData);
+        await axios.put(`/api/nodes/${editingNode.id}`, payload);
         setNotice(`Node '${formData.name}' updated.`);
         setIsModalOpen(false);
       } else {
-        const res = await axios.post("/api/nodes", formData);
+        const res = await axios.post("/api/nodes", payload);
         setIsModalOpen(false);
         setTokenModal({
           nodeName: res.data.node?.name || formData.name,
           setupToken: res.data.setupToken,
           snippet: res.data.daemonEnvSnippet,
+          agentEnvSnippet: res.data.agentEnvSnippet,
+          oneLineCommand: res.data.oneLineCommand,
+          remoteOneLineCommand: res.data.remoteOneLineCommand,
         });
       }
       await fetchNodes();
@@ -327,6 +337,9 @@ export default function Nodes() {
         nodeName: node.name,
         setupToken: res.data.setupToken,
         snippet: res.data.daemonEnvSnippet,
+        agentEnvSnippet: res.data.agentEnvSnippet,
+        oneLineCommand: res.data.oneLineCommand,
+        remoteOneLineCommand: res.data.remoteOneLineCommand,
       });
     } catch (err: any) {
       setError(err.response?.data?.error || "Failed to rotate daemon token");
@@ -548,9 +561,12 @@ export default function Nodes() {
                       </div>
                       <div className="min-w-0">
                         <h3 className="font-bold text-white truncate">{node.name}</h3>
-                        <p className="text-xs font-mono text-cyan-200/70 truncate">
-                          {node.use_ssl ? "https://" : "http://"}
-                          {node.fqdn_or_ip}:{node.daemon_port}
+                        <p className="text-xs font-mono tabular-nums text-cyan-200/70 truncate">
+                          {!node.fqdn_or_ip || node.fqdn_or_ip === "auto" || node.fqdn_or_ip === "pending"
+                            ? "Outbound Agent (Auto-IP)"
+                            : node.connection_mode === "websocket" || node.connection_mode === "http"
+                            ? `${node.fqdn_or_ip} · ${node.connection_mode.toUpperCase()}`
+                            : `${node.use_ssl ? "https://" : "http://"}${node.fqdn_or_ip}:${node.daemon_port}`}
                         </p>
                       </div>
                     </div>
@@ -559,41 +575,53 @@ export default function Nodes() {
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-cyan-100/70 mb-4">
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#040d18] border border-cyan-500/20">
-                      <MapPin className="w-3 h-3 text-amber-300" /> {node.location || "Default"}
-                    </span>
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#040d18] border border-cyan-500/20">
-                      <Clock className="w-3 h-3 text-cyan-300" /> Ping: {formatRelativeHeartbeat(node.last_heartbeat_at)}
-                    </span>
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#040d18] border border-cyan-500/20">
-                      <Network className="w-3 h-3 text-emerald-300" /> {node.freeAllocationCount}/{node.allocationCount} ports free
-                    </span>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono tabular-nums text-cyan-100/75 mb-4">
+                    <span>{node.location || "Global"}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Ping: {formatRelativeHeartbeat(node.last_heartbeat_at)}</span>
+                    {typeof node.uptime_sec === "number" && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Up: {formatUptime(node.uptime_sec)}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{node.freeAllocationCount}/{node.allocationCount} ports free</span>
                   </div>
 
-                  {node.os_info && (
-                    <p className="text-[11px] font-mono text-cyan-300/60 mb-4 truncate">OS: {node.os_info}</p>
+                  {(node.os_info || node.node_hostname) && (
+                    <p className="text-[11px] font-mono text-cyan-300/65 mb-4 truncate">
+                      {[node.node_hostname && `Host: ${node.node_hostname}`, node.os_info && `OS: ${node.os_info}`]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
                   )}
 
                   <div className="grid grid-cols-3 gap-3 mb-5">
                     <div className="bg-[#040d18] rounded-xl p-3 border border-cyan-500/15">
                       <div className="text-[10px] font-mono text-cyan-300/70 uppercase">Memory</div>
-                      <div className="font-bold text-sm text-white mt-0.5">{formatMb(node.total_memory_mb)}</div>
+                      <div className="font-bold text-sm text-white font-mono tabular-nums mt-0.5">{formatMb(node.total_memory_mb)}</div>
+                      <div className="text-[11px] font-mono tabular-nums text-emerald-300/80 mt-0.5">
+                        {typeof node.free_memory_mb === "number" ? `${formatMb(ramUsedMb)} used` : "Allocated"}
+                      </div>
                       <div className="w-full bg-[#0c2136] h-1.5 rounded-full mt-2 overflow-hidden">
                         <div className="h-full bg-emerald-400" style={{ width: `${ramPct}%` }} />
                       </div>
                     </div>
                     <div className="bg-[#040d18] rounded-xl p-3 border border-cyan-500/15">
                       <div className="text-[10px] font-mono text-cyan-300/70 uppercase">Disk</div>
-                      <div className="font-bold text-sm text-white mt-0.5">{formatMb(node.total_disk_mb)}</div>
+                      <div className="font-bold text-sm text-white font-mono tabular-nums mt-0.5">{formatMb(node.total_disk_mb)}</div>
+                      <div className="text-[11px] font-mono tabular-nums text-amber-300/80 mt-0.5">
+                        {typeof node.free_disk_mb === "number" ? `${formatMb(diskUsedMb)} used` : "Pool"}
+                      </div>
                       <div className="w-full bg-[#0c2136] h-1.5 rounded-full mt-2 overflow-hidden">
                         <div className="h-full bg-amber-400" style={{ width: `${diskPct}%` }} />
                       </div>
                     </div>
                     <div className="bg-[#040d18] rounded-xl p-3 border border-cyan-500/15">
                       <div className="text-[10px] font-mono text-cyan-300/70 uppercase">CPU</div>
-                      <div className="font-bold text-sm text-white mt-0.5">{node.total_cpu_cores} Cores</div>
-                      <div className="text-[11px] font-mono text-blue-300 mt-1.5">
+                      <div className="font-bold text-sm text-white font-mono tabular-nums mt-0.5">{node.total_cpu_cores} Cores</div>
+                      <div className="text-[11px] font-mono tabular-nums text-blue-300 mt-1.5">
                         {typeof node.cpu_usage_pct === "number" ? `${node.cpu_usage_pct}% load` : "Idle"}
                       </div>
                     </div>
@@ -700,20 +728,20 @@ export default function Nodes() {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-xs font-mono uppercase text-cyan-300/80">FQDN or Public IP</label>
+                  <label className="mb-1 block text-xs font-mono uppercase text-cyan-300/80">
+                    FQDN or Public IP <span className="text-emerald-300/80 normal-case">(Optional — Auto for Agent)</span>
+                  </label>
                   <input
-                    required
                     type="text"
                     value={formData.fqdn_or_ip}
                     onChange={(e) => setFormData({ ...formData, fqdn_or_ip: e.target.value })}
                     className="w-full rounded-xl border border-cyan-500/25 bg-[#040b14] px-3.5 py-2.5 text-sm text-white font-mono focus:border-amber-400 focus:outline-none"
-                    placeholder="node1.example.com"
+                    placeholder="Leave blank for outbound node-agent.js"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-mono uppercase text-cyan-300/80">Daemon Port</label>
                   <input
-                    required
                     type="number"
                     min={1}
                     max={65535}
@@ -816,37 +844,79 @@ export default function Nodes() {
         </div>
       )}
 
-      {/* One-Time Daemon Setup Token Modal */}
+      {/* One-Time Node Token & One-Line Launch Command Modal */}
       {tokenModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-xl rounded-2xl border border-amber-400/40 bg-[#071422] shadow-2xl overflow-hidden">
+          <div className="w-full max-w-2xl rounded-2xl border border-amber-400/40 bg-[#071422] shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between border-b border-cyan-500/20 px-6 py-4 bg-[#040e1a]">
               <div className="flex items-center gap-2.5">
                 <Key className="w-5 h-5 text-amber-300" />
-                <h2 className="text-lg font-bold text-white">One-Time Daemon Setup Token — {tokenModal.nodeName}</h2>
+                <h2 className="text-lg font-bold text-white">Connect Node Agent — {tokenModal.nodeName}</h2>
               </div>
               <button type="button" onClick={() => setTokenModal(null)} className="text-cyan-300 hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="p-6 space-y-4">
+            <div className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
               <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-xs text-amber-200">
-                Save this token now. The Panel only keeps a SHA-256 hash and encrypted credential—this plaintext token will not be shown again unless rotated.
+                Save this token now. Any external server only needs <strong>PANEL_URL</strong> and <strong>NODE_TOKEN</strong> to join online automatically via WebSocket or HTTP heartbeat.
               </div>
+
+              {tokenModal.remoteOneLineCommand && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-mono uppercase text-emerald-300 flex items-center gap-1.5">
+                      <Terminal className="w-3.5 h-3.5" /> One-Line Start Command (Zero-Install Remote VPS)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText("remoteCmd", tokenModal.remoteOneLineCommand!)}
+                      className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
+                    >
+                      {copiedField === "remoteCmd" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedField === "remoteCmd" ? "Copied" : "Copy Command"}
+                    </button>
+                  </div>
+                  <pre className="rounded-xl bg-[#040b14] border border-emerald-500/30 p-3 font-mono text-xs text-emerald-300 overflow-x-auto whitespace-pre-wrap break-all">
+                    {tokenModal.remoteOneLineCommand}
+                  </pre>
+                </div>
+              )}
+
+              {tokenModal.oneLineCommand && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-mono uppercase text-cyan-300 flex items-center gap-1.5">
+                      <Terminal className="w-3.5 h-3.5" /> Direct Agent CLI (If node-agent.js Present)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText("localCmd", tokenModal.oneLineCommand!)}
+                      className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
+                    >
+                      {copiedField === "localCmd" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedField === "localCmd" ? "Copied" : "Copy CLI"}
+                    </button>
+                  </div>
+                  <pre className="rounded-xl bg-[#040b14] border border-cyan-500/25 p-3 font-mono text-xs text-cyan-100 overflow-x-auto whitespace-pre-wrap break-all">
+                    {tokenModal.oneLineCommand}
+                  </pre>
+                </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-mono uppercase text-cyan-300">DAEMON_TOKEN</span>
+                  <span className="text-xs font-mono uppercase text-cyan-300">NODE_TOKEN</span>
                   <button
                     type="button"
                     onClick={() => copyText("token", tokenModal.setupToken)}
-                    className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200"
+                    className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
                   >
                     {copiedField === "token" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     {copiedField === "token" ? "Copied" : "Copy Token"}
                   </button>
                 </div>
-                <pre className="rounded-xl bg-[#040b14] border border-cyan-500/25 p-3 font-mono text-xs text-emerald-300 overflow-x-auto">
+                <pre className="rounded-xl bg-[#040b14] border border-cyan-500/25 p-3 font-mono text-xs text-amber-300 overflow-x-auto">
                   {tokenModal.setupToken}
                 </pre>
               </div>
@@ -854,19 +924,19 @@ export default function Nodes() {
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-xs font-mono uppercase text-cyan-300 flex items-center gap-1.5">
-                    <Terminal className="w-3.5 h-3.5" /> daemon/.env Snippet
+                    <Terminal className="w-3.5 h-3.5" /> .env Configuration (PANEL_URL + NODE_TOKEN)
                   </span>
                   <button
                     type="button"
-                    onClick={() => copyText("snippet", tokenModal.snippet)}
-                    className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200"
+                    onClick={() => copyText("snippet", tokenModal.agentEnvSnippet || tokenModal.snippet)}
+                    className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200 cursor-pointer"
                   >
                     {copiedField === "snippet" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedField === "snippet" ? "Copied" : "Copy Config"}
+                    {copiedField === "snippet" ? "Copied" : "Copy .env"}
                   </button>
                 </div>
                 <pre className="rounded-xl bg-[#040b14] border border-cyan-500/25 p-3 font-mono text-xs text-cyan-100 overflow-x-auto whitespace-pre-wrap">
-                  {tokenModal.snippet}
+                  {tokenModal.agentEnvSnippet || tokenModal.snippet}
                 </pre>
               </div>
 
@@ -874,7 +944,7 @@ export default function Nodes() {
                 <button
                   type="button"
                   onClick={() => setTokenModal(null)}
-                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-sm font-bold text-[#040b14]"
+                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-sm font-bold text-[#040b14] cursor-pointer"
                 >
                   Done
                 </button>

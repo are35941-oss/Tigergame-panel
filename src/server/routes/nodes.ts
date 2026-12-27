@@ -1,4 +1,6 @@
 import { Router } from "express";
+import fs from "fs";
+import path from "path";
 import { requireAuth } from "../middleware/auth.js";
 import { readJSON } from "../services/db.js";
 import {
@@ -9,6 +11,7 @@ import {
   getNodeById,
   listAllNodes,
   listPublicNodes,
+  markNodeDisconnected,
   readAllAllocations,
   recordNodeHeartbeat,
   regenerateRemoteNodeToken,
@@ -20,26 +23,107 @@ import { selectBestNodeAndAllocation } from "../../utils/nodeScheduler.js";
 
 const router = Router();
 
-function buildSetupSnippet(node: any, setupToken: string) {
-  return [
-    `DAEMON_PORT=${node.daemon_port}`,
-    `DAEMON_TOKEN=${setupToken}`,
-    `PANEL_WS_JWT_SECRET="<match your Panel DAEMON_WS_SECRET / JWT_SECRET>"`,
-    `USE_DOCKER=true`,
-  ].join("\n");
+function inferPanelUrl(req: any): string {
+  if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL)) {
+    return process.env.APP_URL.replace(/\/+$/, "");
+  }
+  const protoHeader = req.headers["x-forwarded-proto"];
+  const proto = typeof protoHeader === "string" && protoHeader.trim() ? protoHeader.split(",")[0].trim() : req.protocol || "http";
+  const hostHeader = req.headers["x-forwarded-host"] || req.headers.host || `127.0.0.1:${process.env.PORT || 3000}`;
+  const host = typeof hostHeader === "string" ? hostHeader.split(",")[0].trim() : String(hostHeader);
+  return `${proto}://${host}`;
 }
 
-// Push-heartbeat endpoint authenticated directly by per-node Daemon Bearer token
+function buildAgentLaunchPayload(req: any, node: any, setupToken: string) {
+  const panelUrl = inferPanelUrl(req);
+  return {
+    panelUrl,
+    oneLineCommand: `node node-agent.js --panel ${panelUrl} --token ${setupToken}`,
+    remoteOneLineCommand: `curl -fsSL ${panelUrl}/api/nodes/agent.js -o node-agent.js && node node-agent.js --panel ${panelUrl} --token ${setupToken}`,
+    agentEnvSnippet: [
+      `PANEL_URL=${panelUrl}`,
+      `NODE_TOKEN=${setupToken}`,
+    ].join("\n"),
+    daemonEnvSnippet: [
+      `PANEL_URL=${panelUrl}`,
+      `NODE_TOKEN=${setupToken}`,
+      `DAEMON_PORT=${node.daemon_port || 8080}`,
+      `DAEMON_TOKEN=${setupToken}`,
+      `USE_DOCKER=true`,
+    ].join("\n"),
+  };
+}
+
+function extractNodeBearerToken(req: any): string {
+  const auth = req.headers.authorization || "";
+  if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const headerToken = req.headers["x-node-token"];
+  return typeof headerToken === "string" ? headerToken.trim() : "";
+}
+
+function extractRemoteIp(req: any): string | undefined {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    return forwarded.split(",")[0].trim().replace(/^::ffff:/, "");
+  }
+  const addr = req.socket?.remoteAddress;
+  return typeof addr === "string" ? addr.replace(/^::ffff:/, "") : undefined;
+}
+
+// Public static download for the zero-dependency node-agent.js script (contains zero secrets)
+router.get("/agent.js", (_req, res) => {
+  try {
+    const agentPath = path.join(process.cwd(), "node-agent.js");
+    if (!fs.existsSync(agentPath)) {
+      return res.status(404).type("text/plain").send("// node-agent.js not found on controller");
+    }
+    const script = fs.readFileSync(agentPath, "utf8");
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(script);
+  } catch (err: any) {
+    res.status(500).type("text/plain").send(`// Error loading node-agent.js: ${err.message}`);
+  }
+});
+
+// Push-heartbeat endpoint authenticated directly by per-node NODE_TOKEN
 router.post("/heartbeat", async (req, res) => {
   try {
-    const auth = req.headers.authorization || "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const token = extractNodeBearerToken(req);
     const node = await verifyNodeBearerToken(token);
     if (!node) {
-      return res.status(401).json({ error: "Invalid daemon token" });
+      return res.status(401).json({ error: "Invalid NODE_TOKEN" });
     }
-    const updated = await recordNodeHeartbeat(node.id, req.body || {});
-    res.json({ success: true, status: updated?.status, last_heartbeat_at: updated?.last_heartbeat_at });
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const updated = await recordNodeHeartbeat(node.id, {
+      ...body,
+      connection_mode: body.connection_mode === "daemon" ? "daemon" : "http",
+      reported_ip: body.reported_ip || extractRemoteIp(req),
+    });
+    res.json({
+      success: true,
+      nodeId: node.id,
+      name: node.name,
+      status: updated?.status,
+      last_heartbeat_at: updated?.last_heartbeat_at,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Graceful offline endpoint when an HTTP-mode node-agent exits cleanly
+router.post("/agent/disconnect", async (req, res) => {
+  try {
+    const token = extractNodeBearerToken(req);
+    const node = await verifyNodeBearerToken(token);
+    if (!node) {
+      return res.status(401).json({ error: "Invalid NODE_TOKEN" });
+    }
+    const updated = await markNodeDisconnected(node.id);
+    res.json({ success: true, status: updated?.status || "offline" });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -141,9 +225,9 @@ router.post("/", async (req, res) => {
       defaultPortRangeEnd,
     } = req.body;
 
-    const targetHost = fqdn_or_ip || hostname || ip;
-    if (!name || !targetHost) {
-      return res.status(400).json({ error: "Node name and FQDN/IP are required" });
+    const targetHost = fqdn_or_ip || hostname || ip || "auto";
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: "Node name is required" });
     }
 
     const created = await createRemoteNode({
@@ -154,18 +238,19 @@ router.post("/", async (req, res) => {
       total_memory_mb: Number(total_memory_mb || memory || 8192),
       total_disk_mb: Number(total_disk_mb || disk || 51200),
       total_cpu_cores: Number(total_cpu_cores || 4),
-      location: location || "Default",
+      location: location || "Global",
       customToken: token,
       defaultPortRangeStart: defaultPortRangeStart ? Number(defaultPortRangeStart) : undefined,
       defaultPortRangeEnd: defaultPortRangeEnd ? Number(defaultPortRangeEnd) : undefined,
     });
 
+    const launch = buildAgentLaunchPayload(req, created.node, created.setupToken);
     res.status(201).json({
       success: true,
       node: created.node,
       setupToken: created.setupToken,
       createdAllocations: created.createdAllocations,
-      daemonEnvSnippet: buildSetupSnippet(created.node, created.setupToken),
+      ...launch,
     });
   } catch (err: any) {
     console.error("Error creating node:", err);
@@ -218,11 +303,12 @@ router.post("/:id/token", async (req, res) => {
     if (!rotated) {
       return res.status(404).json({ error: "Remote node not found" });
     }
+    const launch = buildAgentLaunchPayload(req, rotated.node, rotated.setupToken);
     res.json({
       success: true,
       node: rotated.node,
       setupToken: rotated.setupToken,
-      daemonEnvSnippet: buildSetupSnippet(rotated.node, rotated.setupToken),
+      ...launch,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
