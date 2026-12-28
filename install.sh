@@ -695,7 +695,7 @@ one_click_update() {
   fi
 
   if [[ -d "$DAEMON_DIR" && -f "${DAEMON_DIR}/package.json" ]]; then
-    if [[ -z "$tmp_repo" && ! -d "${source_dir}/daemon" ]]; then
+    if [[ -z "$tmp_repo" && ( "$updated" == "false" || ! -d "${source_dir}/daemon" ) ]]; then
       tmp_repo="$(mktemp -d)"
       git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$tmp_repo"
       source_dir="$tmp_repo"

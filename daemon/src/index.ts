@@ -12,6 +12,13 @@ import axios from "axios";
 import jwt from "jsonwebtoken";
 import Docker from "dockerode";
 import { WebSocketServer, WebSocket } from "ws";
+import {
+  normalizeJarRequest,
+  pickLatestBuildNumber,
+  pickLatestVersionFromFillProject,
+  buildFallbackJarUrls,
+  resolveDockerImageCandidates,
+} from "./provisioning.js";
 
 const PORT = Number(process.env.DAEMON_PORT || 8080);
 const BIND = process.env.DAEMON_BIND || "0.0.0.0";
@@ -128,29 +135,233 @@ function appendLog(serverId: string, chunk: string) {
   }
 }
 
-async function downloadMinecraftJar(type: string, version: string, destPath: string): Promise<void> {
-  const software = (type || "paper").toLowerCase();
-  if (software === "paper" || software === "waterfall" || software === "velocity") {
-    const buildsRes = await axios.get(`https://api.papermc.io/v2/projects/${software}/versions/${version}`, { timeout: 10_000 });
-    const builds: number[] = buildsRes.data?.builds || [];
-    const latestBuild = builds[builds.length - 1];
-    if (latestBuild) {
-      const url = `https://api.papermc.io/v2/projects/${software}/versions/${version}/builds/${latestBuild}/downloads/${software}-${version}-${latestBuild}.jar`;
-      const dl = await axios.get(url, { responseType: "arraybuffer", timeout: 60_000 });
-      await fs.writeFile(destPath, Buffer.from(dl.data));
+const DOWNLOAD_HEADERS = {
+  "User-Agent": "tigergp-daemon/1.0 (https://github.com/are35941-oss/Tigergame-panel)",
+  Accept: "application/json, */*",
+};
+
+async function streamJarToFile(url: string, destPath: string): Promise<boolean> {
+  const tmpPath = `${destPath}.tmp.${Date.now()}`;
+  try {
+    const response = await axios.get(url, {
+      responseType: "stream",
+      headers: DOWNLOAD_HEADERS,
+      timeout: 60_000,
+      maxRedirects: 5,
+    });
+    if (response.status !== 200) {
+      return false;
+    }
+    await fs.ensureDir(path.dirname(destPath));
+    const writer = fs.createWriteStream(tmpPath);
+    response.data.pipe(writer);
+    await new Promise<void>((resolve, reject) => {
+      writer.on("finish", resolve);
+      writer.on("error", reject);
+    });
+    const stat = await fs.stat(tmpPath);
+    if (stat.size < 100 * 1024) {
+      await fs.remove(tmpPath).catch(() => {});
+      return false;
+    }
+    await fs.move(tmpPath, destPath, { overwrite: true });
+    return true;
+  } catch {
+    await fs.remove(tmpPath).catch(() => {});
+    return false;
+  }
+}
+
+async function resolveFillV3Url(project: string, requestedVersion: string): Promise<string | null> {
+  let queryVersion = requestedVersion;
+  if (!queryVersion || queryVersion === "latest") {
+    const projRes = await axios.get(`https://fill.papermc.io/v3/projects/${project}`, {
+      headers: DOWNLOAD_HEADERS,
+      timeout: 10_000,
+    });
+    const resolved = pickLatestVersionFromFillProject(projRes.data?.versions);
+    if (resolved) queryVersion = resolved;
+  }
+
+  try {
+    const vRes = await axios.get(
+      `https://fill.papermc.io/v3/projects/${project}/versions/${encodeURIComponent(queryVersion)}`,
+      { headers: DOWNLOAD_HEADERS, timeout: 10_000 }
+    );
+    const buildNum = pickLatestBuildNumber(vRes.data?.builds);
+    if (buildNum) {
+      const bRes = await axios.get(
+        `https://fill.papermc.io/v3/projects/${project}/versions/${encodeURIComponent(queryVersion)}/builds/${buildNum}`,
+        { headers: DOWNLOAD_HEADERS, timeout: 10_000 }
+      );
+      const url = bRes.data?.downloads?.["server:default"]?.url;
+      if (typeof url === "string" && url.startsWith("http")) {
+        return url;
+      }
+    }
+  } catch {
+    // Try latest version from project metadata if requested version was unavailable
+    const projRes = await axios.get(`https://fill.papermc.io/v3/projects/${project}`, {
+      headers: DOWNLOAD_HEADERS,
+      timeout: 10_000,
+    });
+    const fallbackVer = pickLatestVersionFromFillProject(projRes.data?.versions);
+    if (fallbackVer && fallbackVer !== queryVersion) {
+      const vRes = await axios.get(
+        `https://fill.papermc.io/v3/projects/${project}/versions/${encodeURIComponent(fallbackVer)}`,
+        { headers: DOWNLOAD_HEADERS, timeout: 10_000 }
+      );
+      const buildNum = pickLatestBuildNumber(vRes.data?.builds);
+      if (buildNum) {
+        const bRes = await axios.get(
+          `https://fill.papermc.io/v3/projects/${project}/versions/${encodeURIComponent(fallbackVer)}/builds/${buildNum}`,
+          { headers: DOWNLOAD_HEADERS, timeout: 10_000 }
+        );
+        const url = bRes.data?.downloads?.["server:default"]?.url;
+        if (typeof url === "string" && url.startsWith("http")) {
+          return url;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function downloadMinecraftJar(
+  type: string,
+  version: string,
+  destPath: string,
+  serverId?: string
+): Promise<void> {
+  const { software, version: normVersion } = normalizeJarRequest(type, version);
+  const candidateUrls: string[] = [];
+
+  if (software === "paper" || software === "velocity") {
+    try {
+      const fillUrl = await resolveFillV3Url(software, normVersion);
+      if (fillUrl) candidateUrls.push(fillUrl);
+    } catch (err: any) {
+      if (serverId) appendLog(serverId, `[Daemon] Fill v3 lookup failed (${err.message}), trying mirrors...`);
+    }
+  } else if (software === "vanilla") {
+    try {
+      const manifest = await axios.get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", {
+        headers: DOWNLOAD_HEADERS,
+        timeout: 10_000,
+      });
+      const versions: any[] = manifest.data?.versions || [];
+      const target =
+        normVersion === "latest"
+          ? versions.find((v) => v.type === "release")
+          : versions.find((v) => v.id === normVersion) || versions.find((v) => v.type === "release");
+      if (target?.url) {
+        const detail = await axios.get(target.url, { headers: DOWNLOAD_HEADERS, timeout: 10_000 });
+        const jarUrl = detail.data?.downloads?.server?.url;
+        if (jarUrl) candidateUrls.push(jarUrl);
+      }
+    } catch (err: any) {
+      if (serverId) appendLog(serverId, `[Daemon] Mojang manifest lookup failed (${err.message}), trying mirrors...`);
+    }
+  } else if (software === "fabric") {
+    try {
+      const ver = normVersion === "latest" ? "1.21.4" : normVersion;
+      const loaders = await axios.get(`https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(ver)}`, {
+        headers: DOWNLOAD_HEADERS,
+        timeout: 10_000,
+      });
+      const loaderVer = Array.isArray(loaders.data) && loaders.data[0]?.loader?.version ? loaders.data[0].loader.version : "0.16.10";
+      candidateUrls.push(`https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(ver)}/${loaderVer}/1.0.1/server/jar`);
+    } catch {}
+  }
+
+  for (const fallbackUrl of buildFallbackJarUrls(software, normVersion)) {
+    if (!candidateUrls.includes(fallbackUrl)) {
+      candidateUrls.push(fallbackUrl);
+    }
+  }
+
+  for (const url of candidateUrls) {
+    if (await streamJarToFile(url, destPath)) {
+      if (serverId) {
+        appendLog(serverId, `[Daemon] Downloaded server.jar (${software} ${normVersion})`);
+      }
       return;
     }
   }
-  if (software === "purpur") {
-    const url = `https://api.purpurmc.org/v2/purpur/${version}/latest/download`;
-    const dl = await axios.get(url, { responseType: "arraybuffer", timeout: 60_000 });
-    await fs.writeFile(destPath, Buffer.from(dl.data));
-    return;
+
+  throw new Error(`Unable to download ${software} (${normVersion}) server JAR from any mirror`);
+}
+
+async function ensureDockerImage(dockerClient: Docker, javaVersion: string, serverId: string): Promise<string> {
+  const candidates = resolveDockerImageCandidates(javaVersion);
+  let lastError: Error | null = null;
+
+  for (const image of candidates) {
+    try {
+      await dockerClient.getImage(image).inspect();
+      return image;
+    } catch {
+      // Image not cached locally; pull it automatically
+      appendLog(serverId, `[Daemon] Pulling Docker image ${image} (first run may take a moment)...`);
+      try {
+        const pullStream = await dockerClient.pull(image);
+        await new Promise<void>((resolve, reject) => {
+          dockerClient.modem.followProgress(pullStream, (err: Error | null) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+        appendLog(serverId, `[Daemon] Docker image ${image} ready.`);
+        return image;
+      } catch (pullErr: any) {
+        lastError = pullErr instanceof Error ? pullErr : new Error(String(pullErr));
+      }
+    }
   }
-  // Fallback placeholder if offline/custom jar will be uploaded via File Manager
-  if (!fs.existsSync(destPath)) {
-    await fs.writeFile(destPath, "");
+
+  throw lastError || new Error(`Failed to pull any Java runtime Docker image`);
+}
+
+async function createServerDockerContainer(
+  dockerClient: Docker,
+  opts: {
+    id: string;
+    port: number;
+    ramMb: number;
+    cpuLimitPct: number;
+    javaVersion: string;
+    serverDir: string;
   }
+): Promise<string> {
+  await dockerClient.ping();
+  const image = await ensureDockerImage(dockerClient, opts.javaVersion, opts.id);
+  const containerName = `tigergp_${opts.id}`;
+
+  // Clean up any leftover container with the same name before recreating
+  try {
+    const existing = dockerClient.getContainer(containerName);
+    await existing.remove({ force: true });
+  } catch {}
+
+  const container = await dockerClient.createContainer({
+    Image: image,
+    name: containerName,
+    WorkingDir: "/data",
+    OpenStdin: true,
+    Tty: true,
+    Cmd: ["java", "-Xms256M", `-Xmx${opts.ramMb}M`, "-jar", "server.jar", "nogui"],
+    ExposedPorts: { [`${opts.port}/tcp`]: {}, [`${opts.port}/udp`]: {} },
+    HostConfig: {
+      Binds: [`${opts.serverDir}:/data`],
+      Memory: opts.ramMb * 1024 * 1024,
+      NanoCpus: Math.max(1_000_000, Math.round((opts.cpuLimitPct / 100) * 1e9)),
+      PortBindings: {
+        [`${opts.port}/tcp`]: [{ HostPort: String(opts.port) }],
+        [`${opts.port}/udp`]: [{ HostPort: String(opts.port) }],
+      },
+    },
+  });
+  return container.id;
 }
 
 function getDiskStatsMb(): { totalDiskMb: number; freeDiskMb: number } {
@@ -244,8 +455,11 @@ app.post("/servers", async (req, res) => {
     );
 
     const jarPath = path.join(serverDir, "server.jar");
-    if (!fs.existsSync(jarPath) || fs.statSync(jarPath).size === 0) {
-      await downloadMinecraftJar(type, version, jarPath).catch((err) => {
+    if (fs.existsSync(jarPath) && fs.statSync(jarPath).size < 100 * 1024) {
+      await fs.remove(jarPath).catch(() => {});
+    }
+    if (!fs.existsSync(jarPath)) {
+      await downloadMinecraftJar(type, version, jarPath, id).catch((err) => {
         appendLog(id, `[Daemon] JAR download deferred (${err.message})`);
       });
     }
@@ -253,26 +467,14 @@ app.post("/servers", async (req, res) => {
     let containerId: string | null = null;
     if (docker) {
       try {
-        const image = `eclipse-temurin:${javaVersion || "21"}-jre`;
-        const container = await docker.createContainer({
-          Image: image,
-          name: `tigergp_${id}`,
-          WorkingDir: "/data",
-          OpenStdin: true,
-          Tty: true,
-          Cmd: ["java", `-Xms256M`, `-Xmx${ramMb}M`, "-jar", "server.jar", "nogui"],
-          ExposedPorts: { [`${port}/tcp`]: {}, [`${port}/udp`]: {} },
-          HostConfig: {
-            Binds: [`${serverDir}:/data`],
-            Memory: ramMb * 1024 * 1024,
-            NanoCpus: Math.max(1, Math.round((cpuLimitPct / 100) * 1e9)),
-            PortBindings: {
-              [`${port}/tcp`]: [{ HostPort: String(port) }],
-              [`${port}/udp`]: [{ HostPort: String(port) }],
-            },
-          },
+        containerId = await createServerDockerContainer(docker, {
+          id,
+          port: Number(port),
+          ramMb: Number(ramMb),
+          cpuLimitPct: Number(cpuLimitPct),
+          javaVersion: String(javaVersion || "21"),
+          serverDir,
         });
-        containerId = container.id;
       } catch (dockerErr: any) {
         appendLog(id, `[Daemon] Docker unavailable (${dockerErr.message}); falling back to managed JVM process.`);
       }
@@ -342,17 +544,63 @@ app.post("/servers/:id/power", async (req, res) => {
         runtimes.set(id, handle);
       }
 
-      if (meta.containerId && docker) {
-        const container = docker.getContainer(meta.containerId);
-        await container.start();
-        const stream = await container.attach({ stream: true, stdout: true, stderr: true, stdin: true });
-        handle.containerStream = stream;
-        stream.on("data", (buf: Buffer) => appendLog(id, buf.toString("utf8")));
-      } else {
-        const jarPath = path.join(serverDir, "server.jar");
-        if (!fs.existsSync(jarPath) || fs.statSync(jarPath).size === 0) {
-          throw new Error("server.jar is missing or empty. Upload or reinstall before starting.");
+      const jarPath = path.join(serverDir, "server.jar");
+      if (!fs.existsSync(jarPath) || fs.statSync(jarPath).size < 100 * 1024) {
+        if (fs.existsSync(jarPath)) await fs.remove(jarPath).catch(() => {});
+        appendLog(id, `[Daemon] server.jar missing; downloading ${meta.type} ${meta.version}...`);
+        await downloadMinecraftJar(meta.type, meta.version, jarPath, id);
+      }
+
+      if (docker && !meta.containerId) {
+        try {
+          meta.containerId = await createServerDockerContainer(docker, {
+            id,
+            port: meta.port,
+            ramMb: meta.ramMb,
+            cpuLimitPct: meta.cpuLimitPct,
+            javaVersion: meta.javaVersion || "21",
+            serverDir,
+          });
+          saveState(state);
+        } catch (dockerErr: any) {
+          appendLog(id, `[Daemon] Docker unavailable (${dockerErr.message}); using managed JVM process.`);
         }
+      }
+
+      let startedInDocker = false;
+      if (meta.containerId && docker) {
+        try {
+          const container = docker.getContainer(meta.containerId);
+          await container.start();
+          const stream = await container.attach({ stream: true, stdout: true, stderr: true, stdin: true });
+          handle.containerStream = stream;
+          stream.on("data", (buf: Buffer) => appendLog(id, buf.toString("utf8")));
+          startedInDocker = true;
+        } catch (err: any) {
+          // If container was deleted externally, recreate once and retry
+          if (err?.statusCode === 404 || String(err?.message || "").includes("no such container")) {
+            meta.containerId = await createServerDockerContainer(docker, {
+              id,
+              port: meta.port,
+              ramMb: meta.ramMb,
+              cpuLimitPct: meta.cpuLimitPct,
+              javaVersion: meta.javaVersion || "21",
+              serverDir,
+            });
+            saveState(state);
+            const container = docker.getContainer(meta.containerId);
+            await container.start();
+            const stream = await container.attach({ stream: true, stdout: true, stderr: true, stdin: true });
+            handle.containerStream = stream;
+            stream.on("data", (buf: Buffer) => appendLog(id, buf.toString("utf8")));
+            startedInDocker = true;
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (!startedInDocker) {
         const child = spawn(
           "java",
           [`-Xms256M`, `-Xmx${meta.ramMb}M`, "-jar", "server.jar", "nogui"],
