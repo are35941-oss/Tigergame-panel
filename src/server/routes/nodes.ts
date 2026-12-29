@@ -19,7 +19,14 @@ import {
   verifyNodeBearerToken,
 } from "../services/nodeStore.js";
 import { nodeDaemonClient, NodeOfflineError } from "../services/nodeClient.js";
-import { selectBestNodeAndAllocation } from "../../utils/nodeScheduler.js";
+import { selectBestNodeAndAllocation, evaluateNodeHealthStatus } from "../../utils/nodeScheduler.js";
+import { getActiveAgentCount } from "../services/nodeAgentGateway.js";
+import {
+  buildNodeInstallScript,
+  buildOneLineCurlInstallCommand,
+  isValidNodeTokenFormat,
+  sanitizePanelOrigin,
+} from "../../utils/nodeInstaller.js";
 
 const router = Router();
 
@@ -35,11 +42,11 @@ function inferPanelUrl(req: any): string {
 }
 
 function buildAgentLaunchPayload(req: any, node: any, setupToken: string) {
-  const panelUrl = inferPanelUrl(req);
+  const panelUrl = sanitizePanelOrigin(inferPanelUrl(req));
   return {
     panelUrl,
     oneLineCommand: `node node-agent.js --panel ${panelUrl} --token ${setupToken}`,
-    remoteOneLineCommand: `curl -fsSL ${panelUrl}/api/nodes/agent.js -o node-agent.js && node node-agent.js --panel ${panelUrl} --token ${setupToken}`,
+    remoteOneLineCommand: buildOneLineCurlInstallCommand(panelUrl, setupToken),
     agentEnvSnippet: [
       `PANEL_URL=${panelUrl}`,
       `NODE_TOKEN=${setupToken}`,
@@ -85,6 +92,26 @@ router.get("/agent.js", (_req, res) => {
     res.send(script);
   } catch (err: any) {
     res.status(500).type("text/plain").send(`// Error loading node-agent.js: ${err.message}`);
+  }
+});
+
+// Public one-line VPS auto-installer script (installs Node.js + node-agent.js + systemd/nohup service)
+router.get("/install.sh", (req, res) => {
+  try {
+    const queryToken = typeof req.query.token === "string" ? req.query.token.trim() : "";
+    if (queryToken && !isValidNodeTokenFormat(queryToken)) {
+      return res.status(400).type("text/plain").send("# Invalid node token format\nexit 1\n");
+    }
+    const panelUrl = sanitizePanelOrigin(inferPanelUrl(req));
+    const script = buildNodeInstallScript({
+      panelUrl,
+      defaultToken: queryToken || undefined,
+    });
+    res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(script);
+  } catch (err: any) {
+    res.status(400).type("text/plain").send(`# Unable to generate installer: ${err?.message || "Invalid request"}\nexit 1\n`);
   }
 });
 
@@ -366,6 +393,33 @@ router.get("/:id/health", async (req, res) => {
     if (node.isLocal) {
       return res.json({ status: "healthy", nodeStatus: "online", message: "Controller local node online" });
     }
+
+    const activeWsCount = getActiveAgentCount(node.id);
+    const isOutboundPushNode =
+      activeWsCount > 0 ||
+      !node.fqdn_or_ip ||
+      node.fqdn_or_ip === "auto" ||
+      node.fqdn_or_ip === "pending" ||
+      node.connection_mode === "websocket" ||
+      node.connection_mode === "http";
+
+    if (isOutboundPushNode) {
+      const evaluatedStatus = evaluateNodeHealthStatus(node);
+      if (evaluatedStatus === "online" || activeWsCount > 0) {
+        return res.json({
+          status: "healthy",
+          nodeStatus: node.status === "maintenance" ? "maintenance" : "online",
+          mode: activeWsCount > 0 ? "websocket" : node.connection_mode || "http",
+          last_heartbeat_at: node.last_heartbeat_at,
+        });
+      }
+      return res.status(503).json({
+        status: "unreachable",
+        nodeStatus: node.status === "maintenance" ? "maintenance" : "offline",
+        error: "Outbound agent is not currently connected. Start node-agent.js or configure PANEL_URL on the node.",
+      });
+    }
+
     try {
       const health = await nodeDaemonClient.getHealth(node);
       await recordNodeHeartbeat(node.id, {

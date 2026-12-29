@@ -20,18 +20,41 @@ import {
   resolveDockerImageCandidates,
 } from "./provisioning.js";
 
+function parseDaemonCliArgs(argv: string[]) {
+  const out: { panel?: string; token?: string } = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === "--panel" || arg === "-p") && argv[i + 1]) {
+      out.panel = argv[++i];
+    } else if (arg.startsWith("--panel=")) {
+      out.panel = arg.slice(8);
+    } else if ((arg === "--token" || arg === "-t") && argv[i + 1]) {
+      out.token = argv[++i];
+    } else if (arg.startsWith("--token=")) {
+      out.token = arg.slice(8);
+    }
+  }
+  return out;
+}
+
+const cliArgs = parseDaemonCliArgs(process.argv.slice(2));
 const PORT = Number(process.env.DAEMON_PORT || 8080);
 const BIND = process.env.DAEMON_BIND || "0.0.0.0";
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), "daemon-data"));
 const SERVERS_DIR = path.join(DATA_DIR, "servers");
 const STATE_FILE = path.join(DATA_DIR, "servers-state.json");
-const DAEMON_TOKEN = process.env.DAEMON_TOKEN || "";
-const WS_JWT_SECRET = process.env.PANEL_WS_JWT_SECRET || "";
+const PANEL_URL = String(cliArgs.panel || process.env.PANEL_URL || "").trim().replace(/\/+$/, "");
+const DAEMON_TOKEN = String(cliArgs.token || process.env.DAEMON_TOKEN || process.env.NODE_TOKEN || "").trim();
+const WS_JWT_SECRET =
+  process.env.PANEL_WS_JWT_SECRET ||
+  (PANEL_URL && DAEMON_TOKEN
+    ? crypto.createHash("sha256").update(`tigergp-ws:${DAEMON_TOKEN}`).digest("hex")
+    : "");
 const USE_DOCKER = process.env.USE_DOCKER !== "false";
 const DOCKER_SOCK = process.env.DOCKER_SOCKET_PATH || "/var/run/docker.sock";
 
 if (!DAEMON_TOKEN || !WS_JWT_SECRET) {
-  console.error("[tigergp-daemon] FATAL: DAEMON_TOKEN and PANEL_WS_JWT_SECRET must be set.");
+  console.error("[tigergp-daemon] FATAL: DAEMON_TOKEN (or NODE_TOKEN) and PANEL_WS_JWT_SECRET must be set.");
   process.exit(1);
 }
 
@@ -894,6 +917,204 @@ setInterval(() => {
   }
 }, 2500);
 
+function getDaemonPrimaryIp(): string | undefined {
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net && net.family === "IPv4" && !net.internal) {
+        return net.address;
+      }
+    }
+  }
+  return undefined;
+}
+
+function collectDaemonTelemetry(connectionMode: "websocket" | "http") {
+  const { totalDiskMb, freeDiskMb } = getDiskStatsMb();
+  return {
+    total_memory_mb: Math.max(128, Math.round(os.totalmem() / (1024 * 1024))),
+    free_memory_mb: Math.max(0, Math.round(os.freemem() / (1024 * 1024))),
+    total_disk_mb: totalDiskMb,
+    free_disk_mb: freeDiskMb,
+    total_cpu_cores: Math.max(1, (os.cpus() || []).length),
+    cpu_usage_pct: sampleCpuUsagePct(),
+    uptime_sec: Math.floor(os.uptime()),
+    hostname: os.hostname(),
+    os_info: `${os.type()} ${os.release()} (${os.arch()})`,
+    agent_version: "daemon-1.0.0",
+    connection_mode: connectionMode,
+    reported_ip: getDaemonPrimaryIp(),
+  };
+}
+
+function startPanelConnector(rawPanelUrl: string, token: string): () => Promise<void> {
+  let activePanelUrl = rawPanelUrl.replace(/\/+$/, "");
+  let panelWs: WebSocket | null = null;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let reconnectAttempt = 0;
+  let shuttingDown = false;
+  let announcedOnline = false;
+
+  const buildUrls = () => {
+    const u = new URL(activePanelUrl);
+    const basePath = u.pathname.replace(/\/+$/, "");
+    const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+    return {
+      wsUrl: `${wsProto}//${u.host}${basePath}/ws/node-agent?token=${encodeURIComponent(token)}`,
+      heartbeatUrl: `${u.origin}${basePath}/api/nodes/heartbeat`,
+      disconnectUrl: `${u.origin}${basePath}/api/nodes/agent/disconnect`,
+    };
+  };
+
+  const sendHttpHeartbeat = async () => {
+    if (shuttingDown) return;
+    try {
+      const { heartbeatUrl } = buildUrls();
+      const res = await axios.post(heartbeatUrl, collectDaemonTelemetry("http"), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "User-Agent": "tigergp-daemon/1.0",
+        },
+        timeout: 10_000,
+        maxRedirects: 5,
+      });
+      const finalUrl: string | undefined = res.request?.res?.responseUrl;
+      if (finalUrl && finalUrl.includes("/api/nodes/heartbeat")) {
+        activePanelUrl = finalUrl.replace(/\/api\/nodes\/heartbeat.*$/, "").replace(/\/+$/, "");
+      }
+      if (!announcedOnline) {
+        announcedOnline = true;
+        console.log(`[tigergp-daemon] Connected to panel (${activePanelUrl}) via HTTP heartbeat.`);
+      }
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 401) {
+        console.error("[tigergp-daemon] Panel rejected NODE_TOKEN/DAEMON_TOKEN (401). Check your node token in Panel -> Nodes.");
+      } else {
+        console.warn(`[tigergp-daemon] Panel HTTP heartbeat warning: ${err?.message || status || "request failed"}`);
+      }
+    }
+  };
+
+  const ensureHeartbeatLoop = () => {
+    if (heartbeatTimer) return;
+    heartbeatTimer = setInterval(() => {
+      if (shuttingDown) return;
+      if (panelWs && panelWs.readyState === WebSocket.OPEN) {
+        try {
+          panelWs.send(JSON.stringify({ type: "heartbeat", payload: collectDaemonTelemetry("websocket") }));
+          return;
+        } catch {
+          // fall back to HTTP
+        }
+      }
+      void sendHttpHeartbeat();
+    }, 12_000);
+  };
+
+  const scheduleWsReconnect = () => {
+    if (shuttingDown || reconnectTimer) return;
+    const delayMs = Math.min(30_000, 5000 * Math.pow(2, Math.min(reconnectAttempt, 3)));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWebSocket();
+    }, delayMs);
+  };
+
+  const connectWebSocket = () => {
+    if (shuttingDown) return;
+    const { wsUrl } = buildUrls();
+    try {
+      const ws = new WebSocket(wsUrl, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "User-Agent": "tigergp-daemon/1.0",
+        },
+        handshakeTimeout: 10_000,
+      });
+      panelWs = ws;
+
+      ws.on("open", () => {
+        reconnectAttempt = 0;
+        announcedOnline = true;
+        console.log(`[tigergp-daemon] Connected to panel (${activePanelUrl}) via WebSocket.`);
+        try {
+          ws.send(JSON.stringify({ type: "heartbeat", payload: collectDaemonTelemetry("websocket") }));
+        } catch {}
+        ensureHeartbeatLoop();
+      });
+
+      ws.on("close", () => {
+        if (panelWs === ws) panelWs = null;
+        if (!shuttingDown) {
+          void sendHttpHeartbeat();
+          ensureHeartbeatLoop();
+          scheduleWsReconnect();
+        }
+      });
+
+      ws.on("error", () => {
+        if (!shuttingDown) {
+          void sendHttpHeartbeat();
+          ensureHeartbeatLoop();
+        }
+      });
+    } catch {
+      void sendHttpHeartbeat();
+      ensureHeartbeatLoop();
+      scheduleWsReconnect();
+    }
+  };
+
+  console.log(`[tigergp-daemon] Connecting outbound to panel: ${activePanelUrl}`);
+  void sendHttpHeartbeat();
+  ensureHeartbeatLoop();
+  connectWebSocket();
+
+  return async () => {
+    shuttingDown = true;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (panelWs && panelWs.readyState === WebSocket.OPEN) {
+      try {
+        panelWs.send(JSON.stringify({ type: "offline" }));
+        panelWs.close(1000, "Daemon shutdown");
+      } catch {}
+    } else {
+      try {
+        const { disconnectUrl } = buildUrls();
+        await axios.post(
+          disconnectUrl,
+          {},
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            timeout: 3000,
+          }
+        );
+      } catch {}
+    }
+  };
+}
+
+let shutdownPanelConnector: (() => Promise<void>) | null = null;
+
 server.listen(PORT, BIND, () => {
   console.log(`[tigergp-daemon] Listening on ${BIND}:${PORT} (Docker=${USE_DOCKER})`);
+  if (PANEL_URL && /^https?:\/\/.+/i.test(PANEL_URL)) {
+    shutdownPanelConnector = startPanelConnector(PANEL_URL, DAEMON_TOKEN);
+  }
 });
+
+const handleShutdownSignal = async (signal: string) => {
+  console.log(`[tigergp-daemon] Received ${signal}, shutting down cleanly...`);
+  if (shutdownPanelConnector) {
+    await shutdownPanelConnector().catch(() => {});
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2500).unref();
+};
+
+process.on("SIGINT", () => void handleShutdownSignal("SIGINT"));
+process.on("SIGTERM", () => void handleShutdownSignal("SIGTERM"));

@@ -15,7 +15,16 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-$0}"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" 2>/dev/null && pwd || pwd)"
+CLONED_TMP_DIR=""
+
+cleanup_cloned_repo() {
+  if [[ -n "${CLONED_TMP_DIR:-}" && -d "${CLONED_TMP_DIR:-}" ]]; then
+    rm -rf "$CLONED_TMP_DIR"
+  fi
+}
+trap cleanup_cloned_repo EXIT
 
 # --- Defaults (overridable via CLI flags or interactive prompts) ---
 ACTION=""
@@ -56,7 +65,8 @@ Usage: sudo bash install.sh [OPTIONS]
 
 Modes (if omitted, launches interactive menu):
   --panel                 Install / configure tigergp Control Panel
-  --daemon                Install / configure tigergp Node Daemon (worker host)
+  --node                  Connect this VPS as a lightweight Node Agent (only PANEL_URL + NODE_TOKEN)
+  --daemon                Install / configure full tigergp Node Daemon (Docker/JVM worker)
   --both                  Install both Control Panel and Node Daemon on this host
   --one-click-update      Fetch latest from GitHub, backup config, rebuild & restart
   --update                Update existing Panel and/or Daemon from local repo
@@ -76,8 +86,9 @@ Options:
   --daemon-port=PORT      Node Daemon HTTP/WS port (default: 8080)
   --runtime=docker|local  Default execution runtime (default: docker)
   --app-url=URL           Public Panel URL (e.g. https://panel.example.com)
-  --panel-url=URL         Panel URL used by Daemon push-heartbeats
-  --daemon-token=TOKEN    One-time DAEMON_TOKEN generated in Panel -> Nodes
+  --panel-url=URL         Panel URL used by Node Agent / Daemon push-heartbeats
+  --token=TOKEN           One-time NODE_TOKEN generated in Panel -> Nodes
+  --daemon-token=TOKEN    Alias for --token
   --ws-secret=SECRET      Shared WebSocket JWT secret (matches Panel DAEMON_WS_SECRET)
   --skip-firewall         Do not modify ufw / firewalld rules
   --non-interactive       Fail instead of prompting for missing values
@@ -86,32 +97,38 @@ EOF
 }
 
 parse_args() {
-  for arg in "$@"; do
+  while [[ $# -gt 0 ]]; do
+    local arg="$1"
     case "$arg" in
-      --panel) ACTION="panel" ;;
-      --daemon) ACTION="daemon" ;;
-      --both) ACTION="both" ;;
-      --one-click-update) ACTION="one-click-update" ;;
-      --update) ACTION="update" ;;
-      --create-admin) ACTION="create-admin" ;;
-      --restart) ACTION="restart" ;;
-      --uninstall) ACTION="uninstall" ;;
-      --repo=*) REPO_URL="${arg#*=}" ;;
-      --branch=*) REPO_BRANCH="${arg#*=}" ;;
-      --force-update) FORCE_UPDATE="true" ;;
-      --panel-dir=*) PANEL_DIR="${arg#*=}" ;;
-      --daemon-dir=*) DAEMON_DIR="${arg#*=}" ;;
-      --data-dir=*) DAEMON_DATA_DIR="${arg#*=}" ;;
-      --in-place) IN_PLACE="true" ;;
-      --port=*) PANEL_PORT="${arg#*=}" ;;
-      --daemon-port=*) DAEMON_PORT="${arg#*=}" ;;
-      --runtime=*) RUNTIME_TYPE="${arg#*=}" ;;
-      --app-url=*) APP_URL="${arg#*=}" ;;
-      --panel-url=*) PANEL_URL_VAL="${arg#*=}" ;;
-      --daemon-token=*) DAEMON_TOKEN_VAL="${arg#*=}" ;;
-      --ws-secret=*) DAEMON_WS_SECRET_VAL="${arg#*=}" ;;
-      --skip-firewall) SKIP_FIREWALL="true" ;;
-      --non-interactive) NON_INTERACTIVE="true" ;;
+      --panel) ACTION="panel"; shift ;;
+      --node|--agent) ACTION="node"; shift ;;
+      --daemon) ACTION="daemon"; shift ;;
+      --both) ACTION="both"; shift ;;
+      --one-click-update) ACTION="one-click-update"; shift ;;
+      --update) ACTION="update"; shift ;;
+      --create-admin) ACTION="create-admin"; shift ;;
+      --restart) ACTION="restart"; shift ;;
+      --uninstall) ACTION="uninstall"; shift ;;
+      --repo=*) REPO_URL="${arg#*=}"; shift ;;
+      --branch=*) REPO_BRANCH="${arg#*=}"; shift ;;
+      --force-update) FORCE_UPDATE="true"; shift ;;
+      --panel-dir=*) PANEL_DIR="${arg#*=}"; shift ;;
+      --daemon-dir=*) DAEMON_DIR="${arg#*=}"; shift ;;
+      --data-dir=*) DAEMON_DATA_DIR="${arg#*=}"; shift ;;
+      --in-place) IN_PLACE="true"; shift ;;
+      --port=*) PANEL_PORT="${arg#*=}"; shift ;;
+      --daemon-port=*) DAEMON_PORT="${arg#*=}"; shift ;;
+      --runtime=*) RUNTIME_TYPE="${arg#*=}"; shift ;;
+      --app-url=*) APP_URL="${arg#*=}"; shift ;;
+      --panel-url=*) PANEL_URL_VAL="${arg#*=}"; shift ;;
+      --panel-url|--panel) PANEL_URL_VAL="${2:-}"; shift 2 ;;
+      --token=*) DAEMON_TOKEN_VAL="${arg#*=}"; shift ;;
+      --token|-t) DAEMON_TOKEN_VAL="${2:-}"; shift 2 ;;
+      --node-token=*) DAEMON_TOKEN_VAL="${arg#*=}"; shift ;;
+      --daemon-token=*) DAEMON_TOKEN_VAL="${arg#*=}"; shift ;;
+      --ws-secret=*) DAEMON_WS_SECRET_VAL="${arg#*=}"; shift ;;
+      --skip-firewall) SKIP_FIREWALL="true"; shift ;;
+      --non-interactive) NON_INTERACTIVE="true"; shift ;;
       -h|--help) usage; exit 0 ;;
       *)
         log_err "Unknown option: $arg"
@@ -406,8 +423,19 @@ EOF
   systemctl enable --now tigergp-daemon
 }
 
+ensure_repo_source() {
+  if [[ -f "${SCRIPT_DIR}/package.json" && -f "${SCRIPT_DIR}/daemon/package.json" ]]; then
+    return
+  fi
+  log_info "Downloading latest repository from ${REPO_URL} (${REPO_BRANCH})..."
+  CLONED_TMP_DIR="$(mktemp -d)"
+  git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$CLONED_TMP_DIR"
+  SCRIPT_DIR="$CLONED_TMP_DIR"
+}
+
 install_panel() {
   log_info "Configuring tigergp Control Panel..."
+  ensure_repo_source
   if [[ "$IN_PLACE" == "true" ]]; then
     PANEL_DIR="$SCRIPT_DIR"
   else
@@ -435,7 +463,7 @@ install_panel() {
   ensure_runtime_deps
 
   if [[ ! -f "${SCRIPT_DIR}/package.json" ]]; then
-    log_err "Could not find package.json in ${SCRIPT_DIR}. Run install.sh from the tigergp repository root."
+    log_err "Could not find package.json in ${SCRIPT_DIR}."
     exit 1
   fi
 
@@ -491,8 +519,111 @@ EOF
   echo -e "  ${GREEN}${DAEMON_WS_SECRET_VAL}${NC}"
 }
 
+install_node_agent() {
+  log_info "Connecting VPS Node Agent to tigergp Panel..."
+
+  if [[ -z "$PANEL_URL_VAL" ]]; then
+    prompt_val PANEL_URL_VAL "Control Panel URL (e.g. https://panel.example.com)" ""
+  fi
+  if [[ -z "$DAEMON_TOKEN_VAL" ]]; then
+    prompt_secret DAEMON_TOKEN_VAL "Enter NODE_TOKEN from Panel (Nodes -> Add Remote Node)"
+  fi
+
+  PANEL_URL_VAL="${PANEL_URL_VAL%/}"
+  if [[ ! "$PANEL_URL_VAL" =~ ^https?://[a-zA-Z0-9._:/-]+$ ]]; then
+    log_err "Valid PANEL_URL is required (pass --panel-url=https://your-panel.com)."
+    exit 1
+  fi
+  if [[ ! "$DAEMON_TOKEN_VAL" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
+    log_err "Valid NODE_TOKEN is required (pass --token=YOUR_NODE_TOKEN)."
+    exit 1
+  fi
+
+  local node_dir="/opt/tigergp-node"
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    node_dir="${HOME}/.tigergp-node"
+  fi
+  mkdir -p "$node_dir"
+
+  log_info "Downloading node-agent.js from Panel or GitHub..."
+  if ! curl -fsSL "${PANEL_URL_VAL}/api/nodes/agent.js" -o "${node_dir}/node-agent.js"; then
+    local raw_base="${REPO_URL%.git}"
+    raw_base="${raw_base/github.com/raw.githubusercontent.com}"
+    curl -fsSL "${raw_base}/${REPO_BRANCH}/node-agent.js" -o "${node_dir}/node-agent.js"
+  fi
+  chmod 755 "${node_dir}/node-agent.js"
+  node --check "${node_dir}/node-agent.js"
+
+  umask 077
+  cat > "${node_dir}/.env.agent" <<EOF
+PANEL_URL=${PANEL_URL_VAL}
+NODE_TOKEN=${DAEMON_TOKEN_VAL}
+EOF
+  chmod 600 "${node_dir}/.env.agent"
+
+  if [[ -f "${node_dir}/agent.pid" ]]; then
+    local old_pid
+    old_pid="$(cat "${node_dir}/agent.pid" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "${node_dir}/agent.pid"
+  fi
+
+  local node_bin
+  node_bin="$(command -v node)"
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    cat > /etc/systemd/system/tigergp-node.service <<EOF
+[Unit]
+Description=tigergp Lightweight Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${node_dir}
+EnvironmentFile=${node_dir}/.env.agent
+ExecStart=${node_bin} ${node_dir}/node-agent.js
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable tigergp-node >/dev/null 2>&1 || true
+    systemctl restart tigergp-node
+    sleep 2
+    if systemctl is-active --quiet tigergp-node; then
+      log_ok "Node Agent is ONLINE and connected to ${PANEL_URL_VAL} via systemd (tigergp-node)!"
+      log_info "View logs: journalctl -u tigergp-node -f"
+    else
+      log_err "tigergp-node failed to start. Check: journalctl -u tigergp-node -n 30"
+      exit 1
+    fi
+  else
+    nohup "$node_bin" "${node_dir}/node-agent.js" --panel "$PANEL_URL_VAL" --token "$DAEMON_TOKEN_VAL" > "${node_dir}/agent.log" 2>&1 &
+    local agent_pid=$!
+    echo "$agent_pid" > "${node_dir}/agent.pid"
+    sleep 2
+    if kill -0 "$agent_pid" 2>/dev/null; then
+      log_ok "Node Agent is ONLINE (PID ${agent_pid}) and connected to ${PANEL_URL_VAL}!"
+      log_info "View logs: tail -f ${node_dir}/agent.log"
+    else
+      log_err "Node Agent exited unexpectedly. Log:"
+      cat "${node_dir}/agent.log" >&2 || true
+      exit 1
+    fi
+  fi
+}
+
 install_daemon() {
   log_info "Configuring tigergp Node Daemon (Worker Agent)..."
+  ensure_repo_source
   if [[ "$IN_PLACE" == "true" ]]; then
     DAEMON_DIR="${SCRIPT_DIR}/daemon"
   else
@@ -767,10 +898,13 @@ restart_services() {
   if systemctl list-unit-files | grep -q "tigergp-daemon.service"; then
     systemctl restart tigergp-daemon && log_ok "Restarted tigergp-daemon"
   fi
+  if systemctl list-unit-files | grep -q "tigergp-node.service"; then
+    systemctl restart tigergp-node && log_ok "Restarted tigergp-node"
+  fi
 }
 
 uninstall_services() {
-  for svc in tigergp-panel tigergp-daemon; do
+  for svc in tigergp-panel tigergp-daemon tigergp-node; do
     if systemctl list-unit-files | grep -q "${svc}.service"; then
       systemctl disable --now "$svc" || true
       rm -f "/etc/systemd/system/${svc}.service"
@@ -784,26 +918,28 @@ uninstall_services() {
 interactive_menu() {
   banner
   echo -e "  ${CYAN}1)${NC} Install ${BOLD}tigergp Control Panel${NC} (UI + API + Scheduler)"
-  echo -e "  ${CYAN}2)${NC} Install ${BOLD}tigergp Node Daemon${NC} (Remote Worker Agent)"
-  echo -e "  ${CYAN}3)${NC} Install ${BOLD}Both${NC} (All-in-One Panel + Local Daemon)"
-  echo -e "  ${GOLD}4)${NC} ${BOLD}One-Click Panel Updater${NC} (GitHub Pull + Backup + Rebuild)"
-  echo -e "  ${CYAN}5)${NC} Update from Local Directory"
-  echo -e "  ${CYAN}6)${NC} Create Admin / Owner User"
-  echo -e "  ${CYAN}7)${NC} Restart tigergp Services"
-  echo -e "  ${CYAN}8)${NC} Uninstall systemd Services"
+  echo -e "  ${GREEN}2)${NC} Connect ${BOLD}VPS Node Agent${NC} (Fast Online — Only PANEL_URL + NODE_TOKEN)"
+  echo -e "  ${CYAN}3)${NC} Install ${BOLD}tigergp Full Node Daemon${NC} (Docker/JVM Container Host)"
+  echo -e "  ${CYAN}4)${NC} Install ${BOLD}Both${NC} (All-in-One Panel + Local Daemon)"
+  echo -e "  ${GOLD}5)${NC} ${BOLD}One-Click Panel Updater${NC} (GitHub Pull + Backup + Rebuild)"
+  echo -e "  ${CYAN}6)${NC} Update from Local Directory"
+  echo -e "  ${CYAN}7)${NC} Create Admin / Owner User"
+  echo -e "  ${CYAN}8)${NC} Restart tigergp Services"
+  echo -e "  ${CYAN}9)${NC} Uninstall systemd Services"
   echo -e "  ${CYAN}0)${NC} Exit"
   echo ""
   local choice=""
-  read -r -p "$(echo -e "${GOLD}Select an option [0-8]: ${NC}")" choice
+  read -r -p "$(echo -e "${GOLD}Select an option [0-9]: ${NC}")" choice
   case "$choice" in
     1) ACTION="panel" ;;
-    2) ACTION="daemon" ;;
-    3) ACTION="both" ;;
-    4) ACTION="one-click-update" ;;
-    5) ACTION="update" ;;
-    6) ACTION="create-admin" ;;
-    7) ACTION="restart" ;;
-    8) ACTION="uninstall" ;;
+    2) ACTION="node" ;;
+    3) ACTION="daemon" ;;
+    4) ACTION="both" ;;
+    5) ACTION="one-click-update" ;;
+    6) ACTION="update" ;;
+    7) ACTION="create-admin" ;;
+    8) ACTION="restart" ;;
+    9) ACTION="uninstall" ;;
     0) exit 0 ;;
     *) log_err "Invalid selection."; exit 1 ;;
   esac
@@ -811,14 +947,19 @@ interactive_menu() {
 
 main() {
   parse_args "$@"
-  require_root
+  if [[ "$ACTION" != "node" ]]; then
+    require_root
+  fi
 
   if [[ -z "$ACTION" ]]; then
     if [[ "$NON_INTERACTIVE" == "true" ]]; then
-      log_err "Specify one of --panel, --daemon, --both, --one-click-update, --update, --create-admin, --restart, or --uninstall in non-interactive mode."
+      log_err "Specify one of --panel, --node, --daemon, --both, --one-click-update, --update, --create-admin, --restart, or --uninstall in non-interactive mode."
       exit 1
     fi
     interactive_menu
+    if [[ "$ACTION" != "node" ]]; then
+      require_root
+    fi
   fi
 
   case "$ACTION" in
@@ -826,6 +967,13 @@ main() {
       install_base_packages
       ensure_nodejs
       install_panel
+      ;;
+    node)
+      if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        install_base_packages
+        ensure_nodejs
+      fi
+      install_node_agent
       ;;
     daemon)
       install_base_packages

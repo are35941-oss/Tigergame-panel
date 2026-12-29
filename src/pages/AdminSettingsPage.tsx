@@ -25,6 +25,7 @@ export default function AdminSettingsPage(): React.ReactElement {
     { id: "runtime", label: "Runtime", icon: <Cpu size={20} /> },
     { id: "appearance", label: "Appearance", icon: <Image size={20} /> },
     { id: "auth", label: "Authentication", icon: <Key size={20} /> },
+    { id: "ai-keys", label: "AI API Key", icon: <Sparkles size={20} /> },
     { id: "users", label: "Users", icon: <User size={20} /> },
     { id: "system", label: "System", icon: <RefreshCw size={20} /> },
   ];
@@ -152,6 +153,17 @@ export default function AdminSettingsPage(): React.ReactElement {
   const [updateLogs, setUpdateLogs] = useState<string>("");
   const [copiedUpdateCmd, setCopiedUpdateCmd] = useState(false);
 
+  // Private AI API Key Config State (write-only key inputs; never exposed back from server)
+  const [aiConfigMeta, setAiConfigMeta] = useState<any>(null);
+  const [aiProviderPref, setAiProviderPref] = useState<"auto" | "gemini" | "openai-compatible">("auto");
+  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState("");
+  const [geminiModelInput, setGeminiModelInput] = useState("gemini-helium");
+  const [openaiApiKeyInput, setOpenaiApiKeyInput] = useState("");
+  const [aiBaseUrlInput, setAiBaseUrlInput] = useState("https://api.openai.com/v1");
+  const [aiModelInput, setAiModelInput] = useState("gpt-4o-mini");
+  const [isSavingAiConfig, setIsSavingAiConfig] = useState(false);
+  const [aiConfigMsg, setAiConfigMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchUpdateStatus = async () => {
@@ -161,12 +173,76 @@ export default function AdminSettingsPage(): React.ReactElement {
     } catch {}
   };
 
+  const fetchAiConfig = async () => {
+    try {
+      const res = await axios.get("/api/system/ai-config");
+      const cfg = res.data;
+      setAiConfigMeta(cfg);
+      if (cfg?.provider) setAiProviderPref(cfg.provider);
+      if (cfg?.geminiModel) setGeminiModelInput(cfg.geminiModel);
+      if (cfg?.aiBaseUrl) setAiBaseUrlInput(cfg.aiBaseUrl);
+      if (cfg?.aiModel) setAiModelInput(cfg.aiModel);
+    } catch {}
+  };
+
   useEffect(() => {
     if (user?.role === "admin" || user?.role === "owner") {
       axios.get("/api/system/update-info").then((res) => setUpdateInfo(res.data)).catch(() => {});
       fetchUpdateStatus();
+      fetchAiConfig();
     }
   }, [user]);
+
+  const handleSaveAiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingAiConfig(true);
+    setAiConfigMsg(null);
+    try {
+      const res = await axios.put("/api/system/ai-config", {
+        provider: aiProviderPref,
+        geminiApiKey: geminiApiKeyInput.trim() || undefined,
+        geminiModel: geminiModelInput.trim() || undefined,
+        openaiApiKey: openaiApiKeyInput.trim() || undefined,
+        aiBaseUrl: aiBaseUrlInput.trim() || undefined,
+        aiModel: aiModelInput.trim() || undefined,
+      });
+      setAiConfigMeta(res.data.config);
+      setGeminiApiKeyInput("");
+      setOpenaiApiKeyInput("");
+      setAiConfigMsg({
+        text: "Private AI API settings saved & encrypted on the server.",
+        type: "success",
+      });
+    } catch (err: any) {
+      setAiConfigMsg({
+        text: err.response?.data?.error || "Failed to save AI API configuration.",
+        type: "error",
+      });
+    } finally {
+      setIsSavingAiConfig(false);
+    }
+  };
+
+  const handleClearAiKey = async (target: "gemini" | "openai") => {
+    setIsSavingAiConfig(true);
+    setAiConfigMsg(null);
+    try {
+      const payload = target === "gemini" ? { clearGeminiKey: true } : { clearOpenaiKey: true };
+      const res = await axios.put("/api/system/ai-config", payload);
+      setAiConfigMeta(res.data.config);
+      setAiConfigMsg({
+        text: `${target === "gemini" ? "Gemini" : "OpenAI-compatible"} private key removed from Admin Settings.`,
+        type: "success",
+      });
+    } catch (err: any) {
+      setAiConfigMsg({
+        text: err.response?.data?.error || "Failed to clear API key.",
+        type: "error",
+      });
+    } finally {
+      setIsSavingAiConfig(false);
+    }
+  };
 
   const handleSystemUpdate = async () => {
     try {
@@ -1205,6 +1281,178 @@ export default function AdminSettingsPage(): React.ReactElement {
                     <div id="auth" className="scroll-mt-24">
                         {renderGoogleFirebase()}
                     </div>
+
+                    <section id="ai-keys" className="scroll-mt-24 bg-card border border-border-subtle rounded-2xl p-6 md:p-8 shadow-xl relative overflow-hidden">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 border-b border-border-subtle pb-5">
+                        <div>
+                          <h2 className="text-xl font-bold flex items-center text-foreground">
+                            <Sparkles className="mr-3 text-amber-400 w-5 h-5" /> Private AI API Keys
+                          </h2>
+                          <p className="text-xs text-muted-foreground mt-1">
+                            Configure Gemini or any OpenAI-compatible API key for AI Builder &amp; Assistant. Keys are encrypted on the server and never exposed to users or browser responses.
+                          </p>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 shrink-0">
+                          <Lock className="w-3 h-3" /> Encrypted &amp; Private
+                        </span>
+                      </div>
+
+                      {aiConfigMsg && (
+                        <div className={`p-3.5 rounded-xl mb-5 flex items-center gap-2.5 text-sm font-medium border ${
+                          aiConfigMsg.type === "success"
+                            ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                            : "bg-red-500/10 border-red-500/30 text-red-300"
+                        }`}>
+                          {aiConfigMsg.type === "success" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                          <span>{aiConfigMsg.text}</span>
+                        </div>
+                      )}
+
+                      <form onSubmit={handleSaveAiConfig} className="space-y-5">
+                        <div>
+                          <label htmlFor="admin-ai-provider" className="block text-xs font-semibold text-muted-foreground mb-1.5 uppercase tracking-wider">
+                            Active Provider Mode
+                          </label>
+                          <select
+                            id="admin-ai-provider"
+                            value={aiProviderPref}
+                            onChange={(e) => setAiProviderPref(e.target.value as any)}
+                            className="w-full sm:w-72 bg-muted border border-border focus:border-cyan-500 rounded-xl px-4 py-2.5 text-sm text-foreground outline-none"
+                          >
+                            <option value="auto">Auto (Prefer Gemini if configured)</option>
+                            <option value="gemini">Google Gemini</option>
+                            <option value="openai-compatible">OpenAI / Custom Compatible API</option>
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                          <div className="rounded-xl bg-muted/40 border border-border-subtle p-4 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-bold text-foreground">Gemini API Key</span>
+                              {aiConfigMeta?.geminiConfigured ? (
+                                <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 px-2 py-0.5 rounded-full">
+                                  Private ({aiConfigMeta.geminiKeyMasked})
+                                </span>
+                              ) : (
+                                <span className="text-[11px] font-mono text-muted-foreground">Not set</span>
+                              )}
+                            </div>
+                            <div>
+                              <label htmlFor="admin-gemini-key" className="block text-xs text-muted-foreground mb-1">
+                                New / Replace Private Key
+                              </label>
+                              <input
+                                id="admin-gemini-key"
+                                type="password"
+                                autoComplete="new-password"
+                                placeholder={aiConfigMeta?.geminiConfigured ? `Saved privately (${aiConfigMeta.geminiKeyMasked}) — leave blank to keep` : "AIzaSy..."}
+                                value={geminiApiKeyInput}
+                                onChange={(e) => setGeminiApiKeyInput(e.target.value)}
+                                className="w-full bg-background border border-border focus:border-cyan-500 rounded-xl px-3.5 py-2 text-sm text-foreground font-mono outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor="admin-gemini-model" className="block text-xs text-muted-foreground mb-1">
+                                Gemini Model
+                              </label>
+                              <input
+                                id="admin-gemini-model"
+                                type="text"
+                                value={geminiModelInput}
+                                onChange={(e) => setGeminiModelInput(e.target.value)}
+                                placeholder="gemini-helium"
+                                className="w-full bg-background border border-border focus:border-cyan-500 rounded-xl px-3.5 py-2 text-sm text-foreground font-mono outline-none"
+                              />
+                            </div>
+                            {aiConfigMeta?.geminiSource === "admin" && (
+                              <button
+                                type="button"
+                                disabled={isSavingAiConfig}
+                                onClick={() => handleClearAiKey("gemini")}
+                                className="text-xs font-mono text-red-300 hover:text-red-200 underline cursor-pointer"
+                              >
+                                Remove Saved Gemini Key
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="rounded-xl bg-muted/40 border border-border-subtle p-4 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-bold text-foreground">OpenAI / Custom API Key</span>
+                              {aiConfigMeta?.openaiCompatibleConfigured ? (
+                                <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 px-2 py-0.5 rounded-full">
+                                  Private ({aiConfigMeta.openaiKeyMasked})
+                                </span>
+                              ) : (
+                                <span className="text-[11px] font-mono text-muted-foreground">Not set</span>
+                              )}
+                            </div>
+                            <div>
+                              <label htmlFor="admin-openai-key" className="block text-xs text-muted-foreground mb-1">
+                                New / Replace Private Key
+                              </label>
+                              <input
+                                id="admin-openai-key"
+                                type="password"
+                                autoComplete="new-password"
+                                placeholder={aiConfigMeta?.openaiCompatibleConfigured ? `Saved privately (${aiConfigMeta.openaiKeyMasked}) — leave blank to keep` : "sk-... or gsk_..."}
+                                value={openaiApiKeyInput}
+                                onChange={(e) => setOpenaiApiKeyInput(e.target.value)}
+                                className="w-full bg-background border border-border focus:border-cyan-500 rounded-xl px-3.5 py-2 text-sm text-foreground font-mono outline-none"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label htmlFor="admin-ai-baseurl" className="block text-xs text-muted-foreground mb-1">
+                                  Base URL
+                                </label>
+                                <input
+                                  id="admin-ai-baseurl"
+                                  type="url"
+                                  value={aiBaseUrlInput}
+                                  onChange={(e) => setAiBaseUrlInput(e.target.value)}
+                                  placeholder="https://api.openai.com/v1"
+                                  className="w-full bg-background border border-border focus:border-cyan-500 rounded-xl px-3 py-2 text-xs text-foreground font-mono outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="admin-ai-model" className="block text-xs text-muted-foreground mb-1">
+                                  Model Name
+                                </label>
+                                <input
+                                  id="admin-ai-model"
+                                  type="text"
+                                  value={aiModelInput}
+                                  onChange={(e) => setAiModelInput(e.target.value)}
+                                  placeholder="gpt-4o-mini"
+                                  className="w-full bg-background border border-border focus:border-cyan-500 rounded-xl px-3 py-2 text-xs text-foreground font-mono outline-none"
+                                />
+                              </div>
+                            </div>
+                            {aiConfigMeta?.openaiSource === "admin" && (
+                              <button
+                                type="button"
+                                disabled={isSavingAiConfig}
+                                onClick={() => handleClearAiKey("openai")}
+                                className="text-xs font-mono text-red-300 hover:text-red-200 underline cursor-pointer"
+                              >
+                                Remove Saved Provider Key
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 pt-1">
+                          <button
+                            type="submit"
+                            disabled={isSavingAiConfig}
+                            className="bg-gradient-to-r from-blue-600 via-cyan-500 to-emerald-500 hover:from-blue-500 hover:to-emerald-400 border border-amber-400/35 text-white font-semibold px-6 py-2.5 rounded-xl transition-all shadow-md cursor-pointer disabled:opacity-50"
+                          >
+                            {isSavingAiConfig ? "Encrypting & Saving..." : "Save Private AI Keys"}
+                          </button>
+                        </div>
+                      </form>
+                    </section>
 
         
 

@@ -116,10 +116,19 @@
   }
 
   const panelUrl = new URL(rawPanelUrl);
-  const wsProtocol = panelUrl.protocol === "https:" ? "wss:" : "ws:";
-  const wsEndpoint = `${wsProtocol}//${panelUrl.host}${panelUrl.pathname.replace(/\/+$/, "")}/ws/node-agent?token=${encodeURIComponent(nodeToken)}`;
-  const httpHeartbeatUrl = `${panelUrl.origin}${panelUrl.pathname.replace(/\/+$/, "")}/api/nodes/heartbeat`;
-  const httpDisconnectUrl = `${panelUrl.origin}${panelUrl.pathname.replace(/\/+$/, "")}/api/nodes/agent/disconnect`;
+  let activeBaseUrl = `${panelUrl.origin}${panelUrl.pathname.replace(/\/+$/, "")}`;
+
+  function buildEndpoints(base) {
+    const u = new URL(base);
+    const cleanPath = u.pathname.replace(/\/+$/, "");
+    const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+    return {
+      origin: u.origin,
+      wsEndpoint: `${wsProto}//${u.host}${cleanPath}/ws/node-agent?token=${encodeURIComponent(nodeToken)}`,
+      httpHeartbeatUrl: `${u.origin}${cleanPath}/api/nodes/heartbeat`,
+      httpDisconnectUrl: `${u.origin}${cleanPath}/api/nodes/agent/disconnect`,
+    };
+  }
 
   function snapshotCpuTimes() {
     const cpus = os.cpus() || [];
@@ -180,7 +189,7 @@
     };
   }
 
-  function postJson(targetUrl, bodyObj) {
+  function postJson(targetUrl, bodyObj, redirectsLeft = 3) {
     return new Promise((resolve, reject) => {
       const parsed = new URL(targetUrl);
       const client = parsed.protocol === "https:" ? https : http;
@@ -191,11 +200,12 @@
           port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
           path: parsed.pathname + parsed.search,
           method: "POST",
-          timeout: 8000,
+          timeout: 10000,
           headers: {
             "Content-Type": "application/json",
             "Content-Length": Buffer.byteLength(payload),
             Authorization: `Bearer ${nodeToken}`,
+            "User-Agent": `tigergp-agent/${AGENT_VERSION}`,
           },
         },
         (res) => {
@@ -204,17 +214,29 @@
             data += chunk;
           });
           res.on("end", () => {
+            const status = res.statusCode || 0;
+            if ((status === 301 || status === 302 || status === 307 || status === 308) && res.headers.location && redirectsLeft > 0) {
+              try {
+                const redirected = new URL(res.headers.location, parsed);
+                const newBase = redirected.origin + redirected.pathname.replace(/\/api\/nodes\/(heartbeat|agent\/disconnect)$/, "");
+                activeBaseUrl = newBase.replace(/\/+$/, "");
+                postJson(redirected.toString(), bodyObj, redirectsLeft - 1).then(resolve, reject);
+                return;
+              } catch {
+                // fall through to error
+              }
+            }
             let json = null;
             try {
               json = JSON.parse(data);
             } catch {
               // ignore non-json
             }
-            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            if (status >= 200 && status < 300) {
               resolve(json || { success: true });
             } else {
-              const err = new Error((json && json.error) || `HTTP ${res.statusCode}`);
-              err.statusCode = res.statusCode;
+              const err = new Error((json && json.error) || `HTTP ${status}`);
+              err.statusCode = status;
               reject(err);
             }
           });
@@ -234,7 +256,6 @@
   let heartbeatTimer = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
-  let wsFailures = 0;
 
   function clearTimers() {
     if (heartbeatTimer) {
@@ -249,6 +270,7 @@
 
   async function sendHttpHeartbeat() {
     const stats = await collectTelemetry("http");
+    const { httpHeartbeatUrl } = buildEndpoints(activeBaseUrl);
     const res = await postJson(httpHeartbeatUrl, stats);
     reconnectAttempt = 0;
     return res;
@@ -257,16 +279,20 @@
   function startHttpFallbackLoop(reason) {
     if (shuttingDown) return;
     clearTimers();
+    const { httpHeartbeatUrl } = buildEndpoints(activeBaseUrl);
     console.log(`[tigergp-agent] Active HTTP heartbeat mode (${reason}) every ${Math.round(heartbeatIntervalMs / 1000)}s -> ${httpHeartbeatUrl}`);
 
     const tick = async () => {
       if (shuttingDown) return;
       try {
-        await sendHttpHeartbeat();
+        const res = await sendHttpHeartbeat();
+        if (res && res.nodeId) {
+          // keep quiet on steady ticks after first success
+        }
       } catch (err) {
         console.error(`[tigergp-agent] Heartbeat failed: ${err.message}`);
         if (err.statusCode === 401) {
-          console.error("[tigergp-agent] Panel rejected NODE_TOKEN (401 Unauthorized). Check your token.");
+          console.error("[tigergp-agent] Panel rejected NODE_TOKEN (401 Unauthorized). Regenerate token in Panel -> Nodes -> Setup Token.");
         }
       }
     };
@@ -274,11 +300,9 @@
     void tick();
     heartbeatTimer = setInterval(() => void tick(), heartbeatIntervalMs);
 
-    // Periodically try upgrading back to WebSocket if supported
     if (!cli.httpOnly && typeof globalThis.WebSocket === "function") {
       reconnectTimer = setTimeout(() => {
         if (!shuttingDown) {
-          wsFailures = 0;
           connectWebSocket();
         }
       }, 60000);
@@ -288,17 +312,9 @@
   function scheduleWsReconnect() {
     if (shuttingDown) return;
     clearTimers();
-    wsFailures += 1;
-    if (wsFailures >= 3) {
-      startHttpFallbackLoop("WebSocket unavailable; using HTTP fallback");
-      return;
-    }
-    const delayMs = Math.min(15000, 2000 * Math.pow(2, reconnectAttempt));
     reconnectAttempt += 1;
-    console.log(`[tigergp-agent] Reconnecting WebSocket in ${Math.round(delayMs / 1000)}s...`);
-    reconnectTimer = setTimeout(() => {
-      if (!shuttingDown) connectWebSocket();
-    }, delayMs);
+    // Fail fast to HTTP heartbeat so the node stays online immediately even when proxies block WebSockets
+    startHttpFallbackLoop("WebSocket unavailable or closed; keeping node online via HTTP heartbeat");
   }
 
   function connectWebSocket() {
@@ -309,7 +325,8 @@
     }
 
     clearTimers();
-    console.log(`[tigergp-agent] Connecting to TigerGP Panel -> ${panelUrl.origin} ...`);
+    const { origin, wsEndpoint } = buildEndpoints(activeBaseUrl);
+    console.log(`[tigergp-agent] Connecting WebSocket -> ${origin} ...`);
 
     let ws;
     try {
@@ -324,7 +341,6 @@
     ws.addEventListener("open", async () => {
       if (shuttingDown) return;
       reconnectAttempt = 0;
-      wsFailures = 0;
       console.log(`[tigergp-agent] Connected via WebSocket! Heartbeat interval: ${Math.round(heartbeatIntervalMs / 1000)}s`);
 
       const push = async () => {
@@ -355,12 +371,13 @@
     ws.addEventListener("close", (event) => {
       if (activeWs === ws) activeWs = null;
       if (shuttingDown) return;
-      console.warn(`[tigergp-agent] WebSocket disconnected (code ${event.code || 1006}).`);
+      console.warn(`[tigergp-agent] WebSocket disconnected (code ${event.code || 1006}${event.reason ? `: ${event.reason}` : ""}).`);
       scheduleWsReconnect();
     });
 
-    ws.addEventListener("error", () => {
-      // 'close' fires right after error
+    ws.addEventListener("error", (err) => {
+      const msg = (err && err.message) || "WebSocket handshake error";
+      console.warn(`[tigergp-agent] WebSocket error: ${msg}`);
     });
   }
 
@@ -380,6 +397,7 @@
     }
 
     try {
+      const { httpDisconnectUrl } = buildEndpoints(activeBaseUrl);
       await postJson(httpDisconnectUrl, { reason: signal });
     } catch {
       // best effort
@@ -391,5 +409,15 @@
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   console.log(`[tigergp-agent] v${AGENT_VERSION} starting (host: ${os.hostname()}, cores: ${os.cpus().length}, RAM: ${Math.round(os.totalmem() / 1048576)} MB)`);
+  // Perform immediate HTTP check-in first (also follows any http -> https redirect) so the node is ONLINE immediately
+  try {
+    const checkIn = await sendHttpHeartbeat();
+    console.log(`[tigergp-agent] Initial check-in succeeded -> node '${checkIn.name || checkIn.nodeId || "remote"}' is ONLINE`);
+  } catch (err) {
+    console.warn(`[tigergp-agent] Initial HTTP check-in warning: ${err.message}`);
+    if (err.statusCode === 401) {
+      console.error("[tigergp-agent] Invalid NODE_TOKEN (401). Copy a fresh token from Panel -> Nodes -> Setup Token.");
+    }
+  }
   connectWebSocket();
 })();

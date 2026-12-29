@@ -381,4 +381,27 @@ router.get("/update-status", async (req, res) => {
   }
 });
 
+router.get("/ai-config", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+  const { getAdminAiConfigSummary } = await import("../services/aiService.js");
+  res.json(getAdminAiConfigSummary());
+});
+
+router.put("/ai-config", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") {
+    return res.status(403).json({ error: "Forbidden: Admin access required" });
+  }
+  try {
+    const { saveAdminAiConfig } = await import("../services/aiService.js");
+    const summary = saveAdminAiConfig(req.body || {});
+    res.json({ success: true, config: summary });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Failed to save AI API configuration" });
+  }
+});
+
 export default router;

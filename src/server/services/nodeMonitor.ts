@@ -1,5 +1,6 @@
 import { listAllNodes, markStaleNodesOffline, recordNodeHeartbeat } from "./nodeStore.js";
 import { nodeDaemonClient } from "./nodeClient.js";
+import { getActiveAgentCount } from "./nodeAgentGateway.js";
 
 const POLL_INTERVAL_MS = 10_000;
 let timer: NodeJS.Timeout | null = null;
@@ -13,8 +14,9 @@ export async function pollRemoteNodesOnce(): Promise<void> {
     await Promise.allSettled(
       nodes.map(async (node) => {
         if (node.status === "maintenance") return;
-        // Agent-mode nodes connect outbound via WebSocket or HTTP push; only pull-daemon nodes are polled actively
+        // Agent-mode / active WebSocket nodes push live heartbeats outbound; only pull-daemon nodes are polled actively
         if (
+          getActiveAgentCount(node.id) > 0 ||
           !node.fqdn_or_ip ||
           node.fqdn_or_ip === "auto" ||
           node.fqdn_or_ip === "pending" ||

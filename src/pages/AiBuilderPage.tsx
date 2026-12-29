@@ -293,9 +293,13 @@ export default function AiBuilderPage() {
         <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-400/35 text-amber-100 text-xs flex items-start gap-3">
           <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <p className="font-semibold text-amber-200">No server-side AI provider key detected yet</p>
+            <p className="font-semibold text-amber-200">No private AI API key configured yet</p>
             <p className="text-amber-100/80 leading-relaxed">
-              Add <code className="font-mono text-amber-300">GEMINI_API_KEY</code> in <strong>Settings → Secrets</strong> (or set <code className="font-mono text-amber-300">AI_API_KEY</code>, <code className="font-mono text-amber-300">AI_BASE_URL</code>, and <code className="font-mono text-amber-300">AI_MODEL</code> in your server <code className="font-mono text-amber-300">.env</code> for OpenAI, Groq, OpenRouter, or Ollama).
+              Configure your private Gemini or OpenAI-compatible API key inside{" "}
+              <Link to="/admin/settings" className="underline text-amber-300 font-semibold hover:text-white">
+                Admin Settings → AI API Key
+              </Link>{" "}
+              (encrypted server-side and hidden from non-admin users).
             </p>
           </div>
         </div>

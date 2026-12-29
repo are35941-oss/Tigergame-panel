@@ -653,7 +653,7 @@ export default function Nodes() {
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#040d18] border border-cyan-500/25 hover:border-amber-400 text-xs font-mono text-amber-300 transition-colors cursor-pointer"
                     >
                       <Key className="w-3.5 h-3.5" />
-                      Setup Token
+                      Connect / Install
                     </button>
                     <button
                       type="button"
@@ -851,7 +851,7 @@ export default function Nodes() {
             <div className="flex items-center justify-between border-b border-cyan-500/20 px-6 py-4 bg-[#040e1a]">
               <div className="flex items-center gap-2.5">
                 <Key className="w-5 h-5 text-amber-300" />
-                <h2 className="text-lg font-bold text-white">Connect Node Agent — {tokenModal.nodeName}</h2>
+                <h2 className="text-lg font-bold text-white">Connect & Install Node — {tokenModal.nodeName}</h2>
               </div>
               <button type="button" onClick={() => setTokenModal(null)} className="text-cyan-300 hover:text-white">
                 <X className="h-5 w-5" />
@@ -859,14 +859,14 @@ export default function Nodes() {
             </div>
             <div className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
               <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-xs text-amber-200">
-                Save this token now. Any external server only needs <strong>PANEL_URL</strong> and <strong>NODE_TOKEN</strong> to join online automatically via WebSocket or HTTP heartbeat.
+                Paste this one-line <strong>curl</strong> command (via GitHub <code>install.sh</code>) on any fresh Linux VPS. It auto-installs Node.js, configures the background agent service, and brings the node <strong>Online</strong> automatically.
               </div>
 
               {tokenModal.remoteOneLineCommand && (
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="text-xs font-mono uppercase text-emerald-300 flex items-center gap-1.5">
-                      <Terminal className="w-3.5 h-3.5" /> One-Line Start Command (Zero-Install Remote VPS)
+                      <Terminal className="w-3.5 h-3.5" /> One-Line VPS Auto-Install Command (GitHub install.sh → Online)
                     </span>
                     <button
                       type="button"

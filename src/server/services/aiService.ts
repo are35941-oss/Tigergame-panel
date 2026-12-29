@@ -1,9 +1,17 @@
 import { GoogleGenAI } from "@google/genai";
+import fs from "fs";
+import path from "path";
 import {
   extractJsonObject,
   normalizeServerBlueprint,
   type ServerBlueprint,
 } from "../../utils/aiBlueprint.js";
+import { decryptNodeToken, encryptNodeToken } from "../utils/secrets.js";
+import {
+  maskSecretKey,
+  validateAiBaseUrl,
+  type AiProviderPreference,
+} from "../../utils/aiConfig.js";
 
 export type AiProviderId = "auto" | "gemini" | "openai-compatible";
 
@@ -22,62 +30,217 @@ export interface AiProviderStatus {
   envHint: string;
 }
 
+export interface AdminAiConfigSummary {
+  provider: AiProviderPreference;
+  geminiConfigured: boolean;
+  geminiSource: "admin" | "env" | "none";
+  geminiKeyMasked: string | null;
+  geminiModel: string;
+  openaiCompatibleConfigured: boolean;
+  openaiSource: "admin" | "env" | "none";
+  openaiKeyMasked: string | null;
+  aiBaseUrl: string;
+  aiModel: string;
+  privateStorage: true;
+}
+
+interface StoredAiSecrets {
+  provider?: AiProviderPreference;
+  geminiApiKeyEnc?: string;
+  geminiModel?: string;
+  openaiApiKeyEnc?: string;
+  aiBaseUrl?: string;
+  aiModel?: string;
+  updatedAt?: string;
+}
+
 const DEFAULT_GEMINI_MODEL = "gemini-helium";
+const AI_SECRETS_FILE = path.join(process.cwd(), ".data", "ai_secrets.json");
 
 let sharedGeminiClient: GoogleGenAI | null = null;
 let sharedGeminiKeySnapshot = "";
 
-function getGeminiClient(): GoogleGenAI | null {
-  const key = (process.env.GEMINI_API_KEY || "").trim();
-  if (!key) return null;
-  if (!sharedGeminiClient || sharedGeminiKeySnapshot !== key) {
-    sharedGeminiKeySnapshot = key;
+function readStoredAiSecrets(): StoredAiSecrets {
+  try {
+    if (!fs.existsSync(AI_SECRETS_FILE)) return {};
+    const raw = fs.readFileSync(AI_SECRETS_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredAiSecrets(data: StoredAiSecrets): void {
+  fs.mkdirSync(path.dirname(AI_SECRETS_FILE), { recursive: true });
+  fs.writeFileSync(AI_SECRETS_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
+}
+
+function decryptStoredKey(enc?: string): string {
+  if (!enc) return "";
+  try {
+    return decryptNodeToken(enc).trim();
+  } catch {
+    return "";
+  }
+}
+
+function getEffectiveGeminiConfig(): { apiKey: string; model: string; source: "admin" | "env" | "none" } {
+  const stored = readStoredAiSecrets();
+  const adminKey = decryptStoredKey(stored.geminiApiKeyEnc);
+  const envKey = (process.env.GEMINI_API_KEY || "").trim();
+  const model = (stored.geminiModel || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  if (adminKey) return { apiKey: adminKey, model, source: "admin" };
+  if (envKey) return { apiKey: envKey, model, source: "env" };
+  return { apiKey: "", model, source: "none" };
+}
+
+function getGeminiClient(): { client: GoogleGenAI; model: string } | null {
+  const { apiKey, model } = getEffectiveGeminiConfig();
+  if (!apiKey) return null;
+  if (!sharedGeminiClient || sharedGeminiKeySnapshot !== apiKey) {
+    sharedGeminiKeySnapshot = apiKey;
     sharedGeminiClient = new GoogleGenAI({
-      apiKey: key,
+      apiKey,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
   }
-  return sharedGeminiClient;
+  return { client: sharedGeminiClient, model };
 }
 
 function getOpenAICompatConfig(): {
   apiKey: string;
   baseUrl: string;
   model: string;
+  source: "admin" | "env" | "none";
 } | null {
-  const apiKey = (process.env.AI_API_KEY || process.env.OPENAI_API_KEY || "").trim();
-  const baseUrlRaw = (process.env.AI_BASE_URL || (process.env.OPENAI_API_KEY ? "https://api.openai.com/v1" : "")).trim();
+  const stored = readStoredAiSecrets();
+  const adminKey = decryptStoredKey(stored.openaiApiKeyEnc);
+  const envKey = (process.env.AI_API_KEY || process.env.OPENAI_API_KEY || "").trim();
+  const apiKey = adminKey || envKey;
+  const source: "admin" | "env" | "none" = adminKey ? "admin" : envKey ? "env" : "none";
+
+  const baseUrlRaw = (
+    stored.aiBaseUrl ||
+    process.env.AI_BASE_URL ||
+    (apiKey ? "https://api.openai.com/v1" : "")
+  ).trim();
   if (!baseUrlRaw) return null;
 
-  // Validate configured URL scheme and block cloud metadata IP
-  let parsed: URL;
-  try {
-    parsed = new URL(baseUrlRaw);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return null;
-  }
-  if (parsed.hostname === "169.254.169.254" || parsed.hostname === "metadata.google.internal") {
+  const validated = validateAiBaseUrl(baseUrlRaw);
+  if (!validated.valid || !validated.normalized) {
     return null;
   }
 
-  const isLocalHost = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  if (!apiKey && !isLocalHost) {
+  if (!apiKey) {
     return null;
   }
 
-  const model = (process.env.AI_MODEL || "gpt-4o-mini").trim();
+  const model = (stored.aiModel || process.env.AI_MODEL || "gpt-4o-mini").trim() || "gpt-4o-mini";
   return {
     apiKey,
-    baseUrl: baseUrlRaw.replace(/\/+$/, ""),
+    baseUrl: validated.normalized,
     model,
+    source,
   };
 }
 
+export function getAdminAiConfigSummary(): AdminAiConfigSummary {
+  const stored = readStoredAiSecrets();
+  const gemini = getEffectiveGeminiConfig();
+  const openai = getOpenAICompatConfig();
+  const provider: AiProviderPreference =
+    stored.provider === "gemini" || stored.provider === "openai-compatible"
+      ? stored.provider
+      : "auto";
+
+  return {
+    provider,
+    geminiConfigured: Boolean(gemini.apiKey),
+    geminiSource: gemini.source,
+    geminiKeyMasked: maskSecretKey(gemini.apiKey),
+    geminiModel: gemini.model,
+    openaiCompatibleConfigured: Boolean(openai),
+    openaiSource: openai ? openai.source : "none",
+    openaiKeyMasked: openai ? maskSecretKey(openai.apiKey) : null,
+    aiBaseUrl: stored.aiBaseUrl || process.env.AI_BASE_URL || "https://api.openai.com/v1",
+    aiModel: stored.aiModel || process.env.AI_MODEL || "gpt-4o-mini",
+    privateStorage: true,
+  };
+}
+
+export function saveAdminAiConfig(input: {
+  provider?: string;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  openaiApiKey?: string;
+  aiBaseUrl?: string;
+  aiModel?: string;
+  clearGeminiKey?: boolean;
+  clearOpenaiKey?: boolean;
+}): AdminAiConfigSummary {
+  const existing = readStoredAiSecrets();
+  const next: StoredAiSecrets = { ...existing };
+
+  if (input.provider !== undefined) {
+    const p = String(input.provider).toLowerCase();
+    if (p === "auto" || p === "gemini" || p === "openai-compatible") {
+      next.provider = p;
+    } else {
+      throw new Error("Invalid AI provider selection.");
+    }
+  }
+
+  if (input.geminiModel !== undefined) {
+    next.geminiModel = String(input.geminiModel).trim().slice(0, 80) || DEFAULT_GEMINI_MODEL;
+  }
+
+  if (input.clearGeminiKey) {
+    delete next.geminiApiKeyEnc;
+  } else if (typeof input.geminiApiKey === "string" && input.geminiApiKey.trim()) {
+    const raw = input.geminiApiKey.trim();
+    if (raw.length < 10 || raw.length > 512) {
+      throw new Error("Gemini API key length looks invalid.");
+    }
+    next.geminiApiKeyEnc = encryptNodeToken(raw);
+  }
+
+  if (input.aiBaseUrl !== undefined) {
+    const check = validateAiBaseUrl(String(input.aiBaseUrl));
+    if (!check.valid) {
+      throw new Error(check.error);
+    }
+    next.aiBaseUrl = check.normalized || "https://api.openai.com/v1";
+  }
+
+  if (input.aiModel !== undefined) {
+    next.aiModel = String(input.aiModel).trim().slice(0, 120) || "gpt-4o-mini";
+  }
+
+  if (input.clearOpenaiKey) {
+    delete next.openaiApiKeyEnc;
+  } else if (typeof input.openaiApiKey === "string" && input.openaiApiKey.trim()) {
+    const raw = input.openaiApiKey.trim();
+    if (raw.length < 8 || raw.length > 512) {
+      throw new Error("Provider API key length looks invalid.");
+    }
+    next.openaiApiKeyEnc = encryptNodeToken(raw);
+  }
+
+  next.updatedAt = new Date().toISOString();
+  writeStoredAiSecrets(next);
+
+  // Reset cached Gemini client so any updated private key takes effect immediately
+  sharedGeminiClient = null;
+  sharedGeminiKeySnapshot = "";
+
+  return getAdminAiConfigSummary();
+}
+
 export function getAiStatus(): AiProviderStatus {
-  const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || "").trim());
+  const stored = readStoredAiSecrets();
+  const gemini = getEffectiveGeminiConfig();
+  const geminiConfigured = Boolean(gemini.apiKey);
   const openaiCfg = getOpenAICompatConfig();
   let openaiCompatibleHost: string | null = null;
   if (openaiCfg) {
@@ -88,7 +251,7 @@ export function getAiStatus(): AiProviderStatus {
     }
   }
 
-  const preferred = (process.env.AI_PROVIDER || "auto").toLowerCase();
+  const preferred = (stored.provider || process.env.AI_PROVIDER || "auto").toLowerCase();
   let activeProvider: "gemini" | "openai-compatible" | "none" = "none";
   if (preferred === "openai-compatible" && openaiCfg) {
     activeProvider = "openai-compatible";
@@ -103,11 +266,11 @@ export function getAiStatus(): AiProviderStatus {
   return {
     activeProvider,
     geminiConfigured,
-    geminiModel: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+    geminiModel: gemini.model,
     openaiCompatibleConfigured: Boolean(openaiCfg),
     openaiCompatibleModel: openaiCfg?.model || null,
     openaiCompatibleHost,
-    envHint: "Configure GEMINI_API_KEY or AI_API_KEY + AI_BASE_URL + AI_MODEL on the server (Settings > Secrets or .env).",
+    envHint: "Configure your private AI API key in Admin Settings -> AI API Key (encrypted on server).",
   };
 }
 
@@ -116,20 +279,20 @@ function resolveProvider(requested?: AiProviderId): "gemini" | "openai-compatibl
   const pick = requested && requested !== "auto" ? requested : status.activeProvider;
   if (pick === "gemini") {
     if (!status.geminiConfigured) {
-      throw new Error("GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets or .env.");
+      throw new Error("Gemini API key is not configured. Add it privately in Admin Settings -> AI API Key.");
     }
     return "gemini";
   }
   if (pick === "openai-compatible") {
     if (!status.openaiCompatibleConfigured) {
       throw new Error(
-        "No OpenAI-compatible provider is configured. Set AI_API_KEY, AI_BASE_URL, and AI_MODEL (or OPENAI_API_KEY) on the server."
+        "No OpenAI-compatible provider key is configured. Add it privately in Admin Settings -> AI API Key."
       );
     }
     return "openai-compatible";
   }
   throw new Error(
-    "No AI provider API key is configured on the server. Add GEMINI_API_KEY (or AI_API_KEY + AI_BASE_URL + AI_MODEL for any OpenAI-compatible provider) in Settings > Secrets or your server .env file."
+    "No AI provider API key is configured. Add your private key in Admin Settings -> AI API Key."
   );
 }
 
@@ -186,12 +349,11 @@ async function callGemini(params: {
   input: any;
   jsonSchema?: Record<string, any>;
 }): Promise<{ text: string; model: string }> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    throw new Error("GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets or .env.");
+  const resolved = getGeminiClient();
+  if (!resolved) {
+    throw new Error("Gemini API key is not configured. Add it privately in Admin Settings -> AI API Key.");
   }
-
-  const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const { client: ai, model } = resolved;
   const request: Record<string, any> = {
     model,
     input: params.input,
