@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { LoadingOverlay } from "../components/LoadingOverlay";
 import { useSettings } from "../context/SettingsContext";
 import { useNavigate, Link } from "react-router-dom";
@@ -14,16 +14,26 @@ export default function Register() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [needsOwner, setNeedsOwner] = useState(false);
   
   const { panelName, panelLogo, enableRegistration } = useSettings();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    axios
+      .get("/api/auth/setup-status")
+      .then((res) => setNeedsOwner(Boolean(res.data?.needsOwner)))
+      .catch(() => {});
+  }, []);
+
+  const registrationBlocked = enableRegistration === false && !needsOwner;
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     setSuccess("");
 
-    if (enableRegistration === false) {
+    if (registrationBlocked) {
       setError("User registration is currently disabled by administrator.");
       return;
     }
@@ -40,8 +50,13 @@ export default function Register() {
 
     setIsLoading(true);
     try {
-      await axios.post("/api/auth/register", { username, password, confirmPassword });
-      setSuccess("Account created successfully! Redirecting to sign in...");
+      const res = await axios.post("/api/auth/register", { username, password, confirmPassword });
+      const assignedRole = res.data?.user?.role || "user";
+      setSuccess(
+        assignedRole === "owner"
+          ? "Owner account created! Redirecting to sign in..."
+          : "Account created with User role! Redirecting to sign in..."
+      );
       setTimeout(() => navigate("/login"), 1500);
     } catch (err: any) {
       setError(err.response?.data?.error || "Registration failed.");
@@ -105,12 +120,18 @@ export default function Register() {
           </div>
 
           <div className="mb-8">
-            <h2 className="text-3xl font-bold tracking-tight mb-2">Create account</h2>
-            <p className="text-muted-foreground">Sign up to start managing your servers.</p>
+            <h2 className="text-3xl font-bold tracking-tight mb-2">
+              {needsOwner ? "Create owner account" : "Create account"}
+            </h2>
+            <p className="text-muted-foreground">
+              {needsOwner
+                ? "First registered account becomes Owner. All later signups receive the User role."
+                : "Sign up to receive a standard User account."}
+            </p>
           </div>
 
           <form onSubmit={handleRegister} className="space-y-5">
-            {enableRegistration === false && (
+            {registrationBlocked && (
               <div className="p-3 bg-amber-500/10 border border-amber-400/30 text-amber-300 text-sm rounded-lg">
                 User registration is currently disabled by administrator.
               </div>
@@ -180,10 +201,10 @@ export default function Register() {
 
             <button 
               type="submit" 
-              disabled={isLoading || !!success || enableRegistration === false}
+              disabled={isLoading || !!success || registrationBlocked}
               className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-blue-600 via-cyan-500 to-emerald-500 hover:from-blue-500 hover:via-cyan-400 hover:to-emerald-400 border border-amber-400/30 text-white py-3 px-4 rounded-xl font-semibold transition-all shadow-lg shadow-cyan-500/20 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 mt-2"
             >
-              {isLoading ? "Creating account..." : "Create account"}
+              {isLoading ? "Creating account..." : needsOwner ? "Create Owner account" : "Create account"}
               {!isLoading && <ArrowRight size={18} />}
             </button>
           </form>

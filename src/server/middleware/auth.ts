@@ -117,12 +117,16 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
       await writeJSON("api_keys.json", apiKeys);
 
       const users = await readJSON("users.json") || [];
-      let role = "admin";
-      if (apiKey.created_by !== "temp-admin") {
+      let role = "user";
+      if (apiKey.created_by === "temp-admin") {
+        role = "admin";
+      } else {
         const creator = users.find((u: any) => u.id === apiKey.created_by);
-        if (creator) {
-          role = creator.role;
+        if (!creator) {
+          res.status(401).json({ error: "API Key creator no longer exists" });
+          return;
         }
+        role = creator.role || "user";
       }
 
       (req as any).user = { id: apiKey.created_by, role, isApiKey: true, scopes: apiKey.scopes };

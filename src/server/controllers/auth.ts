@@ -2,130 +2,131 @@ import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { readJSON, writeJSON } from "../services/db.js";
+import {
+  determineNewUserRole,
+  normalizeUsername,
+  resolveUserRole,
+  validateRegistrationInput,
+} from "../../utils/authRules.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "tigergp-panel-super-secret";
 
+let usersWriteChain: Promise<void> = Promise.resolve();
+function withUsersWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = usersWriteChain.then(fn, fn);
+  usersWriteChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+export const getSetupStatus = async (_req: Request, res: Response) => {
+  try {
+    const users = (await readJSON("users.json")) || [];
+    res.json({ needsOwner: Array.isArray(users) ? users.length === 0 : true });
+  } catch {
+    res.json({ needsOwner: false });
+  }
+};
+
 export const register = async (req: Request, res: Response) => {
-  const settings = await readJSON("settings.json") || {};
-  if (settings.enableRegistration === false) {
-    res.status(403).json({ error: "User registration is currently disabled by administrator." });
+  const validated = validateRegistrationInput(req.body || {});
+  if (validated.ok === false) {
+    res.status(400).json({ error: validated.error });
     return;
   }
 
-  const { username, password, confirmPassword } = req.body;
+  try {
+    const result = await withUsersWriteLock(async () => {
+      const users = (await readJSON("users.json")) || [];
+      const userList = Array.isArray(users) ? users : [];
+      const isFirstUser = userList.length === 0;
 
-  if (!username || !password || !confirmPassword) {
-    res.status(400).json({ error: "Username, password, and confirm password are required" });
-    return;
+      if (!isFirstUser) {
+        const settings = (await readJSON("settings.json")) || {};
+        if (settings.enableRegistration === false) {
+          return { status: 403 as const, body: { error: "User registration is currently disabled by administrator." } };
+        }
+      }
+
+      const existingUser = userList.find(
+        (u: any) => u.username && u.username.toLowerCase() === validated.username.toLowerCase()
+      );
+      if (existingUser) {
+        return { status: 400 as const, body: { error: "Username is already taken" } };
+      }
+
+      const hashedPassword = await bcrypt.hash(validated.password, 10);
+      const role = determineNewUserRole(userList);
+
+      const newUser = {
+        id: "user-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
+        username: validated.username,
+        password: hashedPassword,
+        role,
+        passwordVersion: 0,
+        createdAt: new Date().toISOString(),
+      };
+
+      userList.push(newUser);
+      await writeJSON("users.json", userList);
+
+      return {
+        status: 201 as const,
+        body: {
+          message:
+            role === "owner"
+              ? "Owner account created successfully!"
+              : "User registered successfully",
+          user: { id: newUser.id, username: newUser.username, role: newUser.role },
+        },
+      };
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to register account" });
   }
-
-  const cleanUsername = username.trim();
-  if (cleanUsername.length < 3) {
-    res.status(400).json({ error: "Username must be at least 3 characters" });
-    return;
-  }
-
-  if (password.length < 6) {
-    res.status(400).json({ error: "Password must be at least 6 characters" });
-    return;
-  }
-
-  if (password !== confirmPassword) {
-    res.status(400).json({ error: "Passwords do not match" });
-    return;
-  }
-
-  const users = await readJSON("users.json") || [];
-  const existingUser = users.find((u: any) => u.username.toLowerCase() === cleanUsername.toLowerCase());
-
-  if (existingUser) {
-    res.status(400).json({ error: "Username is already taken" });
-    return;
-  }
-
-  const { writeJSON } = await import("../services/db.js");
-  const hashedPassword = await bcrypt.hash(password, 10);
-  
-  const newUser = {
-    id: "user-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
-    username: cleanUsername,
-    password: hashedPassword,
-    role: "user",
-    passwordVersion: 0
-  };
-
-  users.push(newUser);
-  await writeJSON("users.json", users);
-
-  res.status(201).json({
-    message: "User registered successfully",
-    user: { id: newUser.id, username: newUser.username, role: newUser.role }
-  });
 };
 
 export const login = async (req: Request, res: Response) => {
-  const { username, password } = req.body;
+  const cleanUsername = normalizeUsername(req.body?.username);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
 
-  if (!username || !password) {
+  if (!cleanUsername || !password) {
     res.status(400).json({ error: "Username and password required" });
     return;
   }
 
-  const isDevMode = process.env.NODE_ENV !== "production" || process.env.PORT === "3000";
-
-  if (isDevMode) {
-    const users = await readJSON("users.json") || [];
-    let user = users.find((u: any) => u.username === username);
-
-    if (!user) {
-      const { writeJSON } = await import("../services/db.js");
-      const hashedPassword = await bcrypt.hash(password, 10);
-      const isOwnerNeeded = users.length === 0 || !users.some((u: any) => u.role === "owner");
-      user = {
-        id: "dev-user-" + Math.random().toString(36).substr(2, 9),
-        username,
-        password: hashedPassword,
-        role: isOwnerNeeded ? "owner" : "admin",
-        passwordVersion: 0
-      };
-      users.push(user);
-      await writeJSON("users.json", users);
-    } else if (!users.some((u: any) => u.role === "owner") && users.length === 1) {
-      // Ensure single existing dev user receives owner role
-      const { writeJSON } = await import("../services/db.js");
-      user.role = "owner";
-      await writeJSON("users.json", users);
-    }
-
-    const role = user.role || "admin";
-    const token = jwt.sign(
-      { id: user.id, username: user.username, role, passwordVersion: user.passwordVersion || 0 },
-      JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res.json({ token, user: { id: user.id, username: user.username, role } });
+  const users = (await readJSON("users.json")) || [];
+  const userList = Array.isArray(users) ? users : [];
+  if (userList.length === 0) {
+    res.status(401).json({ error: "No accounts exist yet. Please register the first account to become Owner." });
     return;
   }
 
-  const users = await readJSON("users.json") || [];
-  
-  const user = users.find((u: any) => u.username === username);
+  const user = userList.find(
+    (u: any) => u.username && u.username.toLowerCase() === cleanUsername.toLowerCase()
+  );
 
-  if (!user) {
-    res.status(401).json({ error: "Invalid credentials" });
+  if (!user || !user.password) {
+    res.status(401).json({ error: "Invalid username or password" });
     return;
   }
 
   const isMatch = await bcrypt.compare(password, user.password);
-
   if (!isMatch) {
-    res.status(401).json({ error: "Invalid credentials" });
+    res.status(401).json({ error: "Invalid username or password" });
     return;
   }
 
-  const role = user.role || "admin";
-  const token = jwt.sign({ id: user.id, username: user.username, role, passwordVersion: user.passwordVersion || 0 }, JWT_SECRET, { expiresIn: "7d" });
+  const role = resolveUserRole(user.role);
+  const token = jwt.sign(
+    { id: user.id, username: user.username, role, passwordVersion: user.passwordVersion || 0 },
+    JWT_SECRET,
+    { expiresIn: "7d" }
+  );
 
   res.json({ token, user: { id: user.id, username: user.username, role } });
 };
@@ -153,8 +154,16 @@ export const getMe = async (req: Request, res: Response) => {
 };
 
 export const getUsers = async (req: Request, res: Response) => {
-  const users = await readJSON("users.json") || [];
-  res.json(users.map((u: any) => ({ id: u.id, username: u.username, role: u.role, isGoogleUser: !!u.googleId })));
+  const users = (await readJSON("users.json")) || [];
+  const userList = Array.isArray(users) ? users : [];
+  res.json(
+    userList.map((u: any) => ({
+      id: u.id,
+      username: u.username,
+      role: resolveUserRole(u.role),
+      isGoogleUser: !!u.googleId,
+    }))
+  );
 };
 
 export const changeUsername = async (req: Request, res: Response) => {
@@ -233,73 +242,87 @@ export const changePassword = async (req: Request, res: Response) => {
 };
 
 export const googleLogin = async (req: Request, res: Response) => {
-  const { email, googleId, name, photoURL } = req.body;
+  const { email, googleId, photoURL } = req.body || {};
 
-  if (!email) {
+  if (!email || typeof email !== "string") {
     res.status(400).json({ error: "Google email is required" });
     return;
   }
 
-  const settings = await readJSON("settings.json") || {};
+  const settings = (await readJSON("settings.json")) || {};
   if (settings.enableGoogleLogin === false) {
     res.status(403).json({ error: "Google Login is disabled on this panel." });
     return;
   }
 
-  // Derive username from Gmail (e.g. jishnumondal32@gmail.com -> jishnumondal32)
-  const emailPrefix = email.split("@")[0].replace(/[^a-zA-Z0-9_.]/g, "");
-  const baseUsername = emailPrefix || "user";
+  const emailPrefix = email.split("@")[0].replace(/[^a-zA-Z0-9_.-]/g, "");
+  const baseUsername = (emailPrefix || "user").slice(0, 28);
 
-  const users = await readJSON("users.json") || [];
-  let user = users.find((u: any) => (u.email && u.email.toLowerCase() === email.toLowerCase()) || (u.googleId && u.googleId === googleId) || (u.username && u.username.toLowerCase() === baseUsername.toLowerCase()));
+  const user = await withUsersWriteLock(async () => {
+    const users = (await readJSON("users.json")) || [];
+    const userList = Array.isArray(users) ? users : [];
 
-  if (!user) {
-    // If no users exist yet in system at all, make this user an admin!
-    const isFirstUser = users.length === 0;
-    const role = isFirstUser ? "admin" : "user";
+    // Match only verified Google identity or linked email (never hijack by username alone)
+    let matched = userList.find(
+      (u: any) =>
+        (googleId && u.googleId && u.googleId === googleId) ||
+        (u.email && u.email.toLowerCase() === email.toLowerCase())
+    );
 
-    const { writeJSON } = await import("../services/db.js");
-    user = {
-      id: "google-user-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
-      username: baseUsername,
-      email,
-      googleId,
-      role,
-      avatar: photoURL || "",
-      passwordVersion: 0,
-      createdAt: new Date().toISOString()
-    };
-    users.push(user);
-    await writeJSON("users.json", users);
-  } else {
-    // Link email & googleId if missing
-    let updated = false;
-    if (!user.email) { user.email = email; updated = true; }
-    if (!user.googleId) { user.googleId = googleId; updated = true; }
-    if (photoURL && !user.avatar) { user.avatar = photoURL; updated = true; }
-    if (updated) {
-      const { writeJSON } = await import("../services/db.js");
-      await writeJSON("users.json", users);
+    if (!matched) {
+      const role = determineNewUserRole(userList);
+      let candidateUsername = baseUsername;
+      let suffix = 1;
+      while (
+        userList.some(
+          (u: any) => u.username && u.username.toLowerCase() === candidateUsername.toLowerCase()
+        )
+      ) {
+        candidateUsername = `${baseUsername.slice(0, 24)}_${suffix++}`;
+      }
+
+      matched = {
+        id: "google-user-" + Date.now() + "-" + Math.random().toString(36).substring(2, 7),
+        username: candidateUsername,
+        email,
+        googleId: googleId || null,
+        role,
+        avatar: photoURL || "",
+        passwordVersion: 0,
+        createdAt: new Date().toISOString(),
+      };
+      userList.push(matched);
+      await writeJSON("users.json", userList);
+    } else {
+      let updated = false;
+      if (!matched.email) { matched.email = email; updated = true; }
+      if (googleId && !matched.googleId) { matched.googleId = googleId; updated = true; }
+      if (photoURL && !matched.avatar) { matched.avatar = photoURL; updated = true; }
+      if (updated) {
+        await writeJSON("users.json", userList);
+      }
     }
-  }
 
-  const role = user.role || "admin";
+    return matched;
+  });
+
+  const role = resolveUserRole(user.role);
   const token = jwt.sign(
     { id: user.id, username: user.username, role, passwordVersion: user.passwordVersion || 0 },
     JWT_SECRET,
     { expiresIn: "7d" }
   );
 
-  res.json({ 
-    token, 
-    user: { 
-      id: user.id, 
-      username: user.username, 
-      role, 
-      email: user.email, 
+  res.json({
+    token,
+    user: {
+      id: user.id,
+      username: user.username,
+      role,
+      email: user.email,
       avatar: user.avatar,
       googleId: user.googleId,
-      isGoogleUser: true 
-    } 
+      isGoogleUser: true,
+    },
   });
 };

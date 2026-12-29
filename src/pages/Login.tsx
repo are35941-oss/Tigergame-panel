@@ -16,6 +16,7 @@ export default function Login() {
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [introDone, setIntroDone] = useState(false);
+  const [needsOwner, setNeedsOwner] = useState(false);
 
   const { login } = useAuth();
   const { 
@@ -24,6 +25,13 @@ export default function Login() {
     firebaseStorageBucket, firebaseMessagingSenderId, firebaseAppId
   } = useSettings();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    axios
+      .get("/api/auth/setup-status")
+      .then((res) => setNeedsOwner(Boolean(res.data?.needsOwner)))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let ctx = gsap.context(() => {
@@ -191,6 +199,11 @@ export default function Login() {
         <p className="login-subtitle">Welcome to the panel</p>
         
         <form onSubmit={handleLogin} className="login-form">
+          {needsOwner && (
+            <div style={{ marginBottom: "0.75rem", padding: "0.65rem 0.85rem", borderRadius: "0.6rem", background: "rgba(251, 191, 36, 0.12)", border: "1px solid rgba(251, 191, 36, 0.4)", color: "#fde68a", fontSize: "0.82rem", lineHeight: 1.4 }}>
+              No accounts exist yet. Register the first account to claim the <strong>Owner</strong> role.
+            </div>
+          )}
           {error && <div className="login-error">{error}</div>}
           
           <div className="input-group">
@@ -267,11 +280,11 @@ export default function Login() {
           </div>
         )}
 
-        {enableRegistration !== false && (
+        {(enableRegistration !== false || needsOwner) && (
           <div style={{ marginTop: "1.2rem", textAlign: "center", fontSize: "0.9rem", color: "rgba(186, 230, 253, 0.85)" }}>
-            Don't have an account?{" "}
+            {needsOwner ? "First-time setup? " : "Don't have an account? "}
             <Link to="/register" style={{ color: "#fbbf24", fontWeight: 600, textDecoration: "underline" }}>
-              Register
+              {needsOwner ? "Create Owner Account" : "Register"}
             </Link>
           </div>
         )}

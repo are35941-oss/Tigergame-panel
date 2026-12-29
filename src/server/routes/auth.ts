@@ -1,9 +1,10 @@
 import express from "express";
-import { login, logout, getMe, getUsers, changePassword, changeUsername, register, googleLogin } from "../controllers/auth.js";
+import { login, logout, getMe, getUsers, changePassword, changeUsername, register, googleLogin, getSetupStatus } from "../controllers/auth.js";
 import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
 
+router.get("/setup-status", getSetupStatus);
 router.post("/register", register);
 router.post("/login", login);
 router.post("/google", googleLogin);

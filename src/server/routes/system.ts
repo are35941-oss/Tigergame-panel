@@ -145,7 +145,7 @@ router.get("/users", async (req, res) => {
   if(user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden"});
   const users = await readJSON("users.json") || [];
   // never return passwords
-  res.json(users.map((u: any) => ({ id: u.id, username: u.username, role: u.role || 'admin', isGoogleUser: !!u.googleId, createdAt: u.createdAt })));
+  res.json(users.map((u: any) => ({ id: u.id, username: u.username, role: u.role || 'user', isGoogleUser: !!u.googleId, createdAt: u.createdAt })));
 });
 
 router.post("/users", async (req, res) => {
